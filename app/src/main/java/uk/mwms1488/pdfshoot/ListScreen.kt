@@ -78,6 +78,7 @@ fun ListScreen(
     onCheckUpdate: () -> Unit,
     onOpen: (Doc) -> Unit,
     onShare: (Doc) -> Unit,
+    onPrint: (Doc) -> Unit,
     onRename: (Doc, String) -> Unit,
     onDelete: (Doc) -> Unit,
 ) {
@@ -152,6 +153,7 @@ fun ListScreen(
                         doc = doc,
                         onOpen = { onOpen(doc) },
                         onShare = { onShare(doc) },
+                        onPrint = { onPrint(doc) },
                         onRename = { renaming = doc },
                         onDelete = { deleting = doc },
                         modifier = Modifier.animateItem(),
@@ -237,6 +239,7 @@ private fun DocRow(
     doc: Doc,
     onOpen: () -> Unit,
     onShare: () -> Unit,
+    onPrint: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
@@ -285,6 +288,11 @@ private fun DocRow(
         Box {
             IconButton(onClick = { menu = true }) { Icon(painterResource(R.drawable.ic_more), contentDescription = "Ще") }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text("Друк") },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_print), contentDescription = null) },
+                    onClick = { menu = false; onPrint() },
+                )
                 DropdownMenuItem(
                     text = { Text("Перейменувати") },
                     leadingIcon = { Icon(painterResource(R.drawable.ic_edit), contentDescription = null) },

@@ -165,6 +165,10 @@ private fun App(onExit: () -> Unit) {
     // Оновлення закриває застосунок: воно чекає, доки користувач повернеться до списку без скану.
     SideEffect { Updater.hold = screen != Screen.List || saving || naming != null || session.pages.isNotEmpty() }
 
+    fun print(file: File) {
+        if (!Printing.print(context, file)) Toast.makeText(context, "Друк недоступний", Toast.LENGTH_SHORT).show()
+    }
+
     AnimatedContent(
         targetState = screen,
         contentKey = { it::class },
@@ -200,6 +204,7 @@ private fun App(onExit: () -> Unit) {
                 },
                 onOpen = { session.screen = Screen.Viewer(it.file.path) },
                 onShare = { Docs.share(context, it.file) },
+                onPrint = { print(it.file) },
                 onRename = { doc, title ->
                     val renamed = Docs.rename(doc.file, title)
                     if (renamed == null) Toast.makeText(context, "Така назва вже є або вона порожня", Toast.LENGTH_SHORT).show()
@@ -255,6 +260,7 @@ private fun App(onExit: () -> Unit) {
                         else session.returnTo?.let { session.screen = it } ?: onExit()
                     },
                     onShare = { Docs.share(context, file) },
+                    onPrint = { print(file) },
                     onRotate = if (ours) ({ session.screen = Screen.Pages(file.path) }) else null,
                     onKeep = if (!target.external) null else ({
                         scope.launch {

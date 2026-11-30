@@ -62,7 +62,7 @@ class ViewerTest {
     @Test
     fun pinchDoubleTapAndOneFingerZoom() {
         val file = pdf("viewer")
-        compose.setContent { ViewerScreen(file, onBack = {}, onShare = {}, onRotate = {}) }
+        compose.setContent { ViewerScreen(file, onBack = {}, onShare = {}, onPrint = {}, onRotate = {}) }
         shot("0-start")
         compose.onRoot().performTouchInput {
             pinch(center - Offset(40f, 0f), center - Offset(300f, 0f), center + Offset(40f, 0f), center + Offset(300f, 0f), 400)

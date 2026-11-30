@@ -77,6 +77,7 @@ fun ViewerScreen(
     file: File,
     onBack: () -> Unit,
     onShare: () -> Unit,
+    onPrint: () -> Unit,
     onRotate: (() -> Unit)?,      // null — файл записаний не нами, кут сторінок у ньому не поправити
     onKeep: (() -> Unit)? = null, // PDF з іншої програми: «Зберегти до сканів»
 ) {
@@ -112,6 +113,9 @@ fun ViewerScreen(
                         IconButton(enabled = pdf != null, onClick = onRotate) {
                             Icon(painterResource(R.drawable.ic_rotate), contentDescription = "Повернути сторінки")
                         }
+                    }
+                    IconButton(enabled = pdf != null, onClick = onPrint) {
+                        Icon(painterResource(R.drawable.ic_print), contentDescription = "Друк")
                     }
                     IconButton(onClick = onShare) {
                         Icon(painterResource(R.drawable.ic_share), contentDescription = "Поширити")
