@@ -4,10 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.os.ParcelFileDescriptor
+import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import java.io.Closeable
 import java.io.File
@@ -176,6 +178,43 @@ class PdfDoc(file: File) : Closeable {
                 postTranslate(left, top)
             }
             page.render(bitmap, clip, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+        }
+    }
+
+    /** Сторінка для розпізнавання: у сірому, і великий кольоровий бітмап живе лише мить. */
+    fun grayPage(index: Int, width: Int): Gray? = Ocr.oneBigBitmap {
+        val bitmap = render(index, width) ?: return@oneBigBitmap null
+        try { Ocr.gray(bitmap) } finally { bitmap.recycle() }
+    }
+
+    /**
+     * Справжній текст сторінки з рамками слів (Android 15+); null — тексту немає (скан) або замало.
+     * Android віддає текст сторінки без рамок, а рамки — лише для знайденого: тож кожне різне слово
+     * шукаємо й беремо збіги, що починаються там, де це слово стоїть.
+     */
+    @RequiresApi(35)
+    @Synchronized
+    fun textLayer(index: Int): List<OcrWord>? {
+        if (closed || index !in 0 until pageCount) return null
+        renderer.openPage(index).use { page ->
+            val text = page.textContents.joinToString("") { it.text }
+            val found = Regex("\\S+").findAll(text).toList()
+            if (found.sumOf { it.value.length } < 20) return null
+            val at = found.associate { it.range.first to it.value }
+            val bounds = HashMap<Int, RectF>()
+            for (word in found.mapTo(LinkedHashSet()) { it.value }) {
+                for (match in page.searchText(word)) {
+                    if (!at[match.textStartIndex].equals(word, ignoreCase = true) || match.bounds.isEmpty()) continue
+                    bounds[match.textStartIndex] = RectF(match.bounds[0]).apply { match.bounds.forEach { union(it) } }
+                }
+            }
+            val w = page.width.toFloat()
+            val h = page.height.toFloat()
+            val words = found.mapNotNull { m ->
+                bounds[m.range.first]?.let { r -> OcrWord(m.value, Box(r.left / w, r.top / h, r.right / w, r.bottom / h)) }
+            }
+            // Рамки знайшлись не для всіх слів — значить, текст і пошук Android розійшлись: краще розпізнати.
+            return if (words.size * 10 >= found.size * 9) words else null
         }
     }
 

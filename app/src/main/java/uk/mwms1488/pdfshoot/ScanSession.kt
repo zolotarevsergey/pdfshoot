@@ -173,6 +173,7 @@ class ScanSession(app: Application) : AndroidViewModel(app) {
             }
             current.result?.delete()
             pages[i] = current.copy(result = result, busy = false)
+            OcrIndex.prefetch(getApplication(), result) // текст — поки знімаються наступні сторінки
         }
     }
 
@@ -187,6 +188,7 @@ class ScanSession(app: Application) : AndroidViewModel(app) {
     fun clear() {
         jobs.values.forEach { it.cancel() }
         jobs.clear()
+        OcrIndex.clearScan()
         pages.clear()
         dir.listFiles()?.forEach { it.delete() }
     }
@@ -194,7 +196,9 @@ class ScanSession(app: Application) : AndroidViewModel(app) {
     /** Готові сторінки — у PDF. Сесія очищується. */
     suspend fun save(title: String): File {
         val files = pages.map { requireNotNull(it.result) { "Сторінка ще обробляється" } }
-        val file = withContext(Dispatchers.IO) { Docs.save(getApplication(), files, title) }
+        val file = withContext(Dispatchers.IO) {
+            Docs.save(getApplication(), files, title).also { runCatching { OcrIndex.adopt(getApplication(), it, files) } }
+        }
         clear()
         return file
     }

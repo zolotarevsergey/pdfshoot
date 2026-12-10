@@ -99,7 +99,14 @@ fun PagesScreen(file: File, onClose: () -> Unit, onSaved: () -> Unit) {
         saving = true
         scope.launch {
             val target = turns.indices.filter { turns[it] % 360 != 0 }.associateWith { base[it] + turns[it] }
-            val ok = withContext(Dispatchers.IO) { PdfWriter.setRotations(file, target) }
+            val ok = withContext(Dispatchers.IO) {
+                // Розпізнане неповернутих сторінок лишається; наново — лише повернуті.
+                OcrIndex.forget(file)?.join()
+                val before = runCatching { Ocr.hash(file) }.getOrNull()
+                PdfWriter.setRotations(file, target).also { ok ->
+                    if (ok && before != null) runCatching { Ocr.carry(context, before, file, target.keys) }
+                }
+            }
             saving = false
             if (ok) onSaved() else Toast.makeText(context, "Не вдалося зберегти файл", Toast.LENGTH_LONG).show()
         }

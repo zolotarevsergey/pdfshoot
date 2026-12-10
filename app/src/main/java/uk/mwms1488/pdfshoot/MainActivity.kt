@@ -96,6 +96,7 @@ private fun App(onExit: () -> Unit) {
     val session: ScanSession = viewModel()
 
     var docs by remember { mutableStateOf<List<Doc>?>(null) } // null — ще читаємо диск
+    LaunchedEffect(Unit) { OcrIndex.warmUp(context) }
     var version by remember { mutableIntStateOf(0) }           // росте після кожної зміни на диску
     var saving by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf<String?>(null) }    // запропонована назва, поки відкрито діалог
@@ -206,11 +207,13 @@ private fun App(onExit: () -> Unit) {
                 onShare = { Docs.share(context, it.file) },
                 onPrint = { print(it.file) },
                 onRename = { doc, title ->
+                    OcrIndex.forget(doc.file) // текст за вмістом — новий шлях підхопить зроблене
                     val renamed = Docs.rename(doc.file, title)
                     if (renamed == null) Toast.makeText(context, "Така назва вже є або вона порожня", Toast.LENGTH_SHORT).show()
                     else version++
                 },
                 onDelete = {
+                    OcrIndex.forget(it.file)
                     it.file.delete()
                     version++
                 },
@@ -266,6 +269,7 @@ private fun App(onExit: () -> Unit) {
                         scope.launch {
                             runCatching { withContext(Dispatchers.IO) { Docs.keep(context, file) } }
                                 .onSuccess {
+                                    OcrIndex.forget(file) // копія має той самий вміст: її текст — з кешу
                                     version++
                                     session.screen = Screen.Viewer(it.path)
                                     Toast.makeText(context, "Збережено до сканів", Toast.LENGTH_SHORT).show()

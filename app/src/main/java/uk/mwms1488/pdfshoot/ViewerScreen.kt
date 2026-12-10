@@ -28,7 +28,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.input.ImeAction
-import kotlin.coroutines.cancellation.CancellationException
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
@@ -50,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -104,12 +104,17 @@ fun ViewerScreen(
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
 
-    // Пошук: текст сторінок розпізнається при першому відкритті пошуку (див. Ocr).
+    // Пошук: текст розпізнається з відкриття документа й далі у фоні (див. OcrIndex), тож до першого
+    // запиту він зазвичай уже готовий.
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
-    var ocrPages by remember(pdf) { mutableStateOf<List<List<OcrWord>?>>(emptyList()) }
-    var ocrStatus by remember(pdf) { mutableStateOf<String?>(null) }
-    var ocrProgress by remember(pdf) { mutableFloatStateOf(0f) }
+    val ocr by remember(file) { OcrIndex.state(file) }.collectAsState()
+    val ocrPages = ocr.pages
+    val ocrStatus = ocr.status
+    DisposableEffect(file, pdf) {
+        if (pdf != null) OcrIndex.open(context, file)
+        onDispose { OcrIndex.close(file) }
+    }
     var hits by remember(pdf) { mutableStateOf<List<Hit>>(emptyList()) }
     var current by remember(pdf) { mutableIntStateOf(-1) }
     var jump by remember { mutableIntStateOf(0) } // кожне +1 — показати збіг [current]
@@ -125,38 +130,8 @@ fun ViewerScreen(
         jump++
     }
 
-    LaunchedEffect(searching, pdf) {
-        if (!searching || pdf == null) return@LaunchedEffect
-        ocrStatus = null
-        val pages = withContext(Dispatchers.IO) { Ocr.cached(context, file, pdf.pageCount) }
-        ocrPages = pages.toList()
-        if (pages.all { it != null }) return@LaunchedEffect
-        try {
-            if (!Ocr.modelsReady(context)) {
-                ocrStatus = "Завантажую словники для розпізнавання (один раз)…"
-                ocrProgress = 0f
-                withContext(Dispatchers.IO) { Ocr.ensureModels(context) { ocrProgress = it } }
-            }
-            val total = pdf.pageCount
-            fun status() {
-                val done = pages.count { it != null }
-                ocrStatus = "Розпізнаю текст: ${done + 1} з $total"
-                ocrProgress = done.toFloat() / total
-            }
-            status()
-            withContext(Dispatchers.Default) {
-                Ocr.recognize(context, file, pdf, pages) { _, _ ->
-                    ocrPages = pages.toList()
-                    status()
-                }
-            }
-            ocrStatus = null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            ocrStatus = if (Ocr.modelsReady(context)) "Не вдалося розпізнати текст" else "Не вдалося завантажити словники — потрібен інтернет"
-        }
-    }
+    // Не вдалося (не було інтернету для словників) — пошук пробує ще раз.
+    LaunchedEffect(searching) { if (searching && pdf != null && ocr.failed) OcrIndex.open(context, file) }
 
     val listState = rememberLazyListState()
     // «Поточна» сторінка — та, що перетинає середину екрана: її показує лічильник.
@@ -168,6 +143,9 @@ fun ViewerScreen(
                 ?: listState.firstVisibleItemIndex
         }
     }
+
+    // Спершу розпізнається сторінка, яку зараз видно, і ті, що за нею.
+    LaunchedEffect(currentPage) { OcrIndex.focusPage(file, currentPage) }
 
     var lastQuery by remember { mutableStateOf("") }
     LaunchedEffect(query, ocrPages, searching) {
@@ -370,7 +348,7 @@ fun ViewerScreen(
                         Text(status, style = MaterialTheme.typography.labelLarge)
                         if (ocrStatus != null && status == ocrStatus && !status.startsWith("Не вдалося")) {
                             LinearProgressIndicator(
-                                progress = { ocrProgress },
+                                progress = { ocr.progress },
                                 modifier = Modifier.padding(top = 6.dp).width(220.dp),
                             )
                         }

@@ -35,4 +35,15 @@ class OcrSearchTest {
         assertEquals(2, Ocr.search(listOf(line("ааа", "а")), "аа").size) // і ті, що перекриваються
         assertEquals(4, Ocr.search(listOf(line("ааа", "а")), "а").size)
     }
+
+    @Test
+    fun blankPagesSkipOcr() {
+        val w = 2000
+        val h = 2828
+        val paper = ByteArray(w * h) { (235 + it % 7).toByte() } // папір із дрібним шумом
+        assertEquals(true, Ocr.blank(Gray(paper, w, h)))
+        // Одне коротке слово: смужка 200×30 темних точок.
+        val word = paper.copyOf().also { for (y in 1000 until 1030) for (x in 500 until 700) it[y * w + x] = 30 }
+        assertEquals(false, Ocr.blank(Gray(word, w, h)))
+    }
 }
