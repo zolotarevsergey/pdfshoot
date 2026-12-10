@@ -20,8 +20,8 @@ android {
         // Android 6.0 — найстарший, на якому працюють CameraX і Compose.
         minSdk = 23
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.7"
+        versionCode = 9
+        versionName = "1.8"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // OpenCV — нативна бібліотека: лише архітектури телефонів (і емулятора на Mac), без x86.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
@@ -74,6 +74,8 @@ dependencies {
     implementation("org.opencv:opencv:4.12.0")
     // Поворот фото з галереї.
     implementation("androidx.exifinterface:exifinterface:1.4.1")
+    // Розпізнавання тексту для пошуку: ML Kit не знає кирилиці, Tesseract — знає (укр + англ).
+    implementation("com.github.adaptech-cz.Tesseract4Android:tesseract4android:4.8.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")

@@ -16,6 +16,19 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
 import kotlin.math.exp
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.input.ImeAction
+import kotlin.coroutines.cancellation.CancellationException
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
@@ -82,8 +95,68 @@ fun ViewerScreen(
     onKeep: (() -> Unit)? = null, // PDF з іншої програми: «Зберегти до сканів»
 ) {
     BackHandler(onBack = onBack)
+    val context = LocalContext.current
     val pdf = remember(file) { runCatching { PdfDoc(file) }.getOrNull() }
     DisposableEffect(pdf) { onDispose { pdf?.close() } }
+
+    // Масштаб і зсув перегляду: тут, а не в області сторінок, бо перехід до збігу пошуку їх скидає.
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+
+    // Пошук: текст сторінок розпізнається при першому відкритті пошуку (див. Ocr).
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var ocrPages by remember(pdf) { mutableStateOf<List<List<OcrWord>?>>(emptyList()) }
+    var ocrStatus by remember(pdf) { mutableStateOf<String?>(null) }
+    var ocrProgress by remember(pdf) { mutableFloatStateOf(0f) }
+    var hits by remember(pdf) { mutableStateOf<List<Hit>>(emptyList()) }
+    var current by remember(pdf) { mutableIntStateOf(-1) }
+    var jump by remember { mutableIntStateOf(0) } // кожне +1 — показати збіг [current]
+    fun closeSearch() {
+        searching = false
+        query = "" // наступний пошук — з порожнього поля, а не з курсором перед старим запитом
+    }
+    BackHandler(enabled = searching) { closeSearch() }
+
+    fun step(delta: Int) {
+        if (hits.isEmpty()) return
+        current = Math.floorMod((if (current < 0) 0 else current + delta), hits.size)
+        jump++
+    }
+
+    LaunchedEffect(searching, pdf) {
+        if (!searching || pdf == null) return@LaunchedEffect
+        ocrStatus = null
+        val pages = withContext(Dispatchers.IO) { Ocr.cached(context, file, pdf.pageCount) }
+        ocrPages = pages.toList()
+        if (pages.all { it != null }) return@LaunchedEffect
+        try {
+            if (!Ocr.modelsReady(context)) {
+                ocrStatus = "Завантажую словники для розпізнавання (один раз)…"
+                ocrProgress = 0f
+                withContext(Dispatchers.IO) { Ocr.ensureModels(context) { ocrProgress = it } }
+            }
+            val total = pdf.pageCount
+            fun status() {
+                val done = pages.count { it != null }
+                ocrStatus = "Розпізнаю текст: ${done + 1} з $total"
+                ocrProgress = done.toFloat() / total
+            }
+            status()
+            withContext(Dispatchers.Default) {
+                Ocr.recognize(context, file, pdf, pages) { _, _ ->
+                    ocrPages = pages.toList()
+                    status()
+                }
+            }
+            ocrStatus = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ocrStatus = if (Ocr.modelsReady(context)) "Не вдалося розпізнати текст" else "Не вдалося завантажити словники — потрібен інтернет"
+        }
+    }
 
     val listState = rememberLazyListState()
     // «Поточна» сторінка — та, що перетинає середину екрана: її показує лічильник.
@@ -96,14 +169,50 @@ fun ViewerScreen(
         }
     }
 
+    var lastQuery by remember { mutableStateOf("") }
+    LaunchedEffect(query, ocrPages, searching) {
+        if (!searching) { hits = emptyList(); current = -1; return@LaunchedEffect }
+        delay(200) // ще друкують
+        val found = withContext(Dispatchers.Default) { Ocr.search(ocrPages, query) }
+        val newQuery = query != lastQuery
+        lastQuery = query
+        hits = found
+        if (found.isEmpty()) {
+            current = -1
+        } else if (newQuery || current !in found.indices) {
+            // Перший збіг — з поточної сторінки й далі, а не з початку документа.
+            current = found.indexOfFirst { it.page >= currentPage }.takeIf { it >= 0 } ?: 0
+            jump++
+        }
+    }
+
     Scaffold(
         topBar = {
-            TopAppBar(
+            if (searching) TopAppBar(
+                title = { SearchField(query, { query = it }, onSearch = { step(1) }) },
+                navigationIcon = {
+                    IconButton(onClick = ::closeSearch) { Icon(painterResource(R.drawable.ic_back), contentDescription = "Закрити пошук") }
+                },
+                actions = {
+                    if (hits.isNotEmpty()) {
+                        Text("${current + 1} / ${hits.size}", style = MaterialTheme.typography.labelLarge)
+                    }
+                    IconButton(enabled = hits.size > 1, onClick = { step(-1) }) {
+                        Icon(painterResource(R.drawable.ic_up), contentDescription = "Попередній збіг")
+                    }
+                    IconButton(enabled = hits.size > 1, onClick = { step(1) }) {
+                        Icon(painterResource(R.drawable.ic_down), contentDescription = "Наступний збіг")
+                    }
+                },
+            ) else TopAppBar(
                 title = { Text(file.nameWithoutExtension, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(painterResource(R.drawable.ic_back), contentDescription = "Назад") }
                 },
                 actions = {
+                    IconButton(enabled = pdf != null, onClick = { searching = true }) {
+                        Icon(painterResource(R.drawable.ic_search), contentDescription = "Пошук тексту")
+                    }
                     if (onKeep != null) {
                         IconButton(enabled = pdf != null, onClick = onKeep) {
                             Icon(painterResource(R.drawable.ic_save), contentDescription = "Зберегти до сканів")
@@ -139,10 +248,6 @@ fun ViewerScreen(
             val heightPx = constraints.maxHeight.toFloat()
             // Рендеримо з запасом, щоб текст лишався чітким при збільшенні, але без зайвої пам'яті.
             val renderWidth = (constraints.maxWidth * 2).coerceIn(600, 2200)
-
-            var scale by remember { mutableFloatStateOf(1f) }
-            var offsetX by remember { mutableFloatStateOf(0f) }
-            var offsetY by remember { mutableFloatStateOf(0f) }
 
             /**
              * Масштаб у [zoom] разів навколо точки екрана [focus] плюс зсув [pan]. Вертикальне, що
@@ -209,6 +314,68 @@ fun ViewerScreen(
                 val s = sharp ?: return@Canvas
                 val now = ViewKey(scale, offsetX, offsetY, listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
                 if (s.key == now) drawImage(s.bitmap.asImageBitmap())
+            }
+
+            // Підсвічування збігів поверх сторінок — у тих самих координатах, що й масштабований список.
+            if (searching && hits.isNotEmpty()) {
+                val byPage = remember(hits) { hits.withIndex().groupBy { it.value.page } }
+                val mark = Color(0x66FFD600)
+                val markCurrent = Color(0x88FF6D00)
+                Canvas(Modifier.fillMaxSize()) {
+                    val layout = listState.layoutInfo
+                    val cx = size.width / 2
+                    val cy = size.height / 2
+                    val pad = 2.dp.toPx()
+                    for (item in layout.visibleItemsInfo) {
+                        val top = (item.offset - layout.viewportStartOffset).toFloat()
+                        for ((i, hit) in byPage[item.index].orEmpty()) {
+                            for (b in hit.boxes) {
+                                val l = (b.left * size.width - cx) * scale + cx + offsetX - pad
+                                val r = (b.right * size.width - cx) * scale + cx + offsetX + pad
+                                val t = (top + b.top * item.size - cy) * scale + cy + offsetY - pad
+                                val bt = (top + b.bottom * item.size - cy) * scale + cy + offsetY + pad
+                                drawRect(if (i == current) markCurrent else mark, Offset(l, t), Size(r - l, bt - t))
+                                if (i == current) drawRect(Color(0xFFFF6D00), Offset(l, t), Size(r - l, bt - t), style = Stroke(2.dp.toPx()))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Перехід до збігу: звичайний масштаб, збіг — на третині висоти екрана.
+            LaunchedEffect(jump) {
+                val hit = hits.getOrNull(current) ?: return@LaunchedEffect
+                scale = 1f
+                offsetX = 0f
+                offsetY = 0f
+                val pageHeight = widthPx / pdf.ratios[hit.page]
+                val y = hit.boxes.minOf { it.top } * pageHeight
+                listState.animateScrollToItem(hit.page, (y - heightPx / 3).toInt().coerceAtLeast(0))
+            }
+
+            val status = when {
+                !searching -> null
+                ocrStatus != null -> ocrStatus
+                query.isNotBlank() && hits.isEmpty() && ocrPages.isNotEmpty() -> "Нічого не знайдено"
+                else -> null
+            }
+            if (status != null) {
+                Surface(
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 16.dp, end = 16.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.9f),
+                    contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                ) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                        Text(status, style = MaterialTheme.typography.labelLarge)
+                        if (ocrStatus != null && status == ocrStatus && !status.startsWith("Не вдалося")) {
+                            LinearProgressIndicator(
+                                progress = { ocrProgress },
+                                modifier = Modifier.padding(top = 6.dp).width(220.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             if (pdf.pageCount > 1) {
@@ -331,6 +498,29 @@ private fun renderSharp(pdf: PdfDoc, items: List<Triple<Int, Float, Int>>, key: 
         pdf.renderRegion(index, bitmap, clip, l, t, r - l, b - t)
     }
     return bitmap
+}
+
+/** Поле пошуку в заголовку: одразу з клавіатурою, «Пошук» на клавіатурі — до наступного збігу. */
+@Composable
+private fun SearchField(value: String, onChange: (String) -> Unit, onSearch: () -> Unit) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    val style = MaterialTheme.typography.titleMedium.copy(color = MaterialTheme.colorScheme.onSurface)
+    Box(contentAlignment = Alignment.CenterStart) {
+        if (value.isEmpty()) {
+            Text("Пошук у документі", style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onChange,
+            modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            singleLine = true,
+            textStyle = style,
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+        )
+    }
 }
 
 @Composable
