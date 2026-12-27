@@ -20,8 +20,8 @@ android {
         // Android 6.0 — найстарший, на якому працюють CameraX і Compose.
         minSdk = 23
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.9"
+        versionCode = 11
+        versionName = "1.9.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // OpenCV — нативна бібліотека: лише архітектури телефонів (і емулятора на Mac), без x86.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }

@@ -13,7 +13,7 @@ NOTES=${1:-}
 APK=${2:-app/build/outputs/apk/release/app-release.apk}
 HOST=wms-oracle
 DIR=/opt/inertia-dist/pdfshoot   # тека Inertia, яку вже роздає Caddy: окремий конфіг не потрібен
-URL=https://92-5-101-235.sslip.io/pdfshoot/
+URL=https://oracle.mwms1488.uk/pdfshoot/
 
 AAPT2=$(ls -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}"/build-tools/*/aapt2 | tail -1)
 BADGING=$("$AAPT2" dump badging "$APK" | sed -n 1p)

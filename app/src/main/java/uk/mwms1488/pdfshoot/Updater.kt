@@ -39,7 +39,7 @@ data class Update(val versionCode: Long, val versionName: String, val url: Strin
  * починається лише тоді, коли користувач нічим не зайнятий ([hold]).
  */
 object Updater {
-    const val SITE = "https://92-5-101-235.sslip.io/pdfshoot/"
+    const val SITE = "https://oracle.mwms1488.uk/pdfshoot/"
 
     /** Стале посилання на останній APK — ним діляться з меню. */
     const val APK_LINK = SITE + "pdfshoot.apk"

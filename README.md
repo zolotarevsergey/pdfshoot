@@ -85,7 +85,7 @@ APK лежить на Oracle Cloud VM (`ssh wms-oracle`) у `/opt/inertia-dist/p
 Inertia, який роздає Caddy:
 
 - `pdfshoot-<версія>.apk` — кожен випуск; `pdfshoot.apk` — копія останнього, стале посилання:
-  <https://92-5-101-235.sslip.io/pdfshoot/pdfshoot.apk> (ним ділиться меню ⋮ → «Поділитися посиланням»).
+  <https://oracle.mwms1488.uk/pdfshoot/pdfshoot.apk> (ним ділиться меню ⋮ → «Поділитися посиланням»).
 - `version.json` — номер останньої версії й адреса її APK; скрипт пише його останнім.
 - `tessdata/ukr.traineddata`, `tessdata/eng.traineddata` — словники для пошуку тексту (tessdata_fast).
   Кладуться окремо й лише раз: `tools/upload-tessdata.sh`.

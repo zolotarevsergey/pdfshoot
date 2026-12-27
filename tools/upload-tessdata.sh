@@ -7,7 +7,7 @@ set -euo pipefail
 
 HOST=wms-oracle
 DIR=/opt/inertia-dist/pdfshoot/tessdata
-URL=https://92-5-101-235.sslip.io/pdfshoot/tessdata/
+URL=https://oracle.mwms1488.uk/pdfshoot/tessdata/
 SRC=https://github.com/tesseract-ocr/tessdata_fast/raw/main/
 
 TMP=$(mktemp -d)
