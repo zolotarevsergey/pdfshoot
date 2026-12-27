@@ -31,5 +31,16 @@ print(json.dumps({"versionCode": int(sys.argv[1]), "versionName": sys.argv[2], "
                  ensure_ascii=False, indent=2))' "$CODE" "$NAME" "${URL}pdfshoot-$NAME.apk" "$NOTES" \
   | ssh "$HOST" "cat > $DIR/version.json.tmp && mv $DIR/version.json.tmp $DIR/version.json"
 
-curl -fsS "${URL}version.json" | grep "\"versionCode\": $CODE" >/dev/null && echo "version.json: $CODE"
-[ "$(curl -sI -o /dev/null -w '%{http_code}' "${URL}pdfshoot.apk")" = 200 ] && echo "Роздається: ${URL}pdfshoot.apk"
+curl -fsS "${URL}version.json" | grep "\"versionCode\": $CODE" >/dev/null \
+  || { echo "version.json не показує $CODE; старі APK лишаються" >&2; exit 1; }
+echo "version.json: $CODE"
+for FILE in pdfshoot-$NAME.apk pdfshoot.apk; do
+  [ "$(curl -sI -o /dev/null -w '%{http_code}' "${URL}$FILE")" = 200 ] \
+    || { echo "$FILE не роздається; старі APK лишаються" >&2; exit 1; }
+done
+echo "Роздається: ${URL}pdfshoot.apk"
+
+# Новий випуск роздається: APK попередніх видаляються. На місці кожного — посилання на pdfshoot.apk: телефон
+# міг запам'ятати стару адресу оновлення, тоді він отримає найновіше, а не 404.
+ssh "$HOST" "cd $DIR && find . -maxdepth 1 -type f -name 'pdfshoot-[0-9]*.apk' ! -name 'pdfshoot-$NAME.apk' -printf '%f\n' \
+  | while read -r old; do ln -s pdfshoot.apk \"\$old.link\" && mv -f \"\$old.link\" \"\$old\" && echo \"Видалено: \$old\"; done"
