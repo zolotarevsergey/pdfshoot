@@ -22,6 +22,11 @@ import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performTextReplacement
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -62,7 +67,7 @@ class ViewerTest {
     @Test
     fun pinchDoubleTapAndOneFingerZoom() {
         val file = pdf("viewer")
-        compose.setContent { ViewerScreen(file, onBack = {}, onShare = {}, onPrint = {}, onRotate = {}) }
+        compose.setContent { ViewerScreen(file, onBack = {}, onShare = {}, onPrint = {}, onRename = {}, onPages = {}, onCrop = {}) }
         shot("0-start")
         compose.onRoot().performTouchInput {
             pinch(center - Offset(40f, 0f), center - Offset(300f, 0f), center + Offset(40f, 0f), center + Offset(300f, 0f), 400)
@@ -92,7 +97,13 @@ class ViewerTest {
     fun rotateOnePageAndSave() {
         val file = pdf("rotate")
         var saved = false
-        compose.setContent { PagesScreen(file, onClose = {}, onSaved = { saved = true }) }
+        val edit = EditState(file.path, external = false, count = 3)
+        compose.setContent {
+            PagesScreen(edit, saving = false, PageActions({}, {}, {}, {}), onClose = {}, onSave = {
+                PdfEdit.write(context, file, edit.pages, file)
+                saved = true
+            })
+        }
         compose.waitForIdle()
         Thread.sleep(500)
         compose.onAllNodesWithContentDescription("Повернути вправо")[1].performClick()
@@ -103,5 +114,76 @@ class ViewerTest {
         compose.waitUntil(5000) { saved }
         assertTrue(saved)
         assertEquals(listOf(0, 90, 180), PdfWriter.rotations(file))
+    }
+
+    @Test
+    fun moveAndDeletePages() {
+        val file = pdf("order")
+        val second = PdfWriter.image(file, 1)!!
+        val third = PdfWriter.image(file, 2)!!
+        val edit = EditState(file.path, external = false, count = 3)
+        compose.setContent {
+            PagesScreen(edit, saving = false, PageActions({}, {}, {}, {}), onClose = {}, onSave = { PdfEdit.write(context, file, edit.pages, file) })
+        }
+        compose.waitUntil(5000) { compose.onAllNodesWithContentDescription("Сторінка 3").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Сторінка 3").performClick()
+        shot("7-page-menu")
+        compose.onNodeWithText("Перемістити раніше").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(0, 2, 1), edit.pages.map { it.origin })
+        compose.onNodeWithContentDescription("Сторінка 1").performClick()
+        compose.onNodeWithText("Видалити сторінку").performClick()
+        shot("8-deleted")
+        compose.onNodeWithText("Зберегти").performClick()
+        compose.waitForIdle()
+        assertEquals(2, PdfWriter.rotations(file)!!.size)
+        assertTrue(third.contentEquals(PdfWriter.image(file, 0)))
+        assertTrue(second.contentEquals(PdfWriter.image(file, 1)))
+    }
+
+    @Test
+    fun renameInViewer() {
+        val file = pdf("name")
+        var title: String? = null
+        compose.setContent { ViewerScreen(file, onBack = {}, onShare = {}, onPrint = {}, onRename = { title = it }, onPages = {}, onCrop = {}) }
+        compose.onNodeWithText("name").performClick()
+        compose.onNodeWithText("Зберегти").assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).performTextReplacement("Акт №5")
+        compose.onNodeWithText("Зберегти").performClick()
+        compose.waitForIdle()
+        assertEquals("Акт №5", title)
+    }
+
+    @Test
+    fun selectSeveralDocuments() {
+        val docs = listOf("a", "b", "c").map { Doc(pdf(it), 3, System.currentTimeMillis()) }
+        var shared: List<Doc> = emptyList()
+        var archived: Triple<Int, ArchiveFormat, Boolean>? = null
+        var deleted: List<Doc> = emptyList()
+        compose.setContent {
+            ListScreen(
+                docs = docs, saving = false, onScan = {}, appVersion = "1", onShareApk = {}, onShareLink = {}, onCheckUpdate = {}, onOpen = {},
+                onShare = { shared = it }, onPrint = {}, onRename = { _, _ -> }, onDelete = { deleted = it },
+                onArchive = { list, _, format, send -> archived = Triple(list.size, format, send) },
+            )
+        }
+        compose.onNodeWithText("a").performTouchInput { longClick() }
+        compose.onNodeWithText("c").performClick()
+        compose.onNodeWithText("Вибрано: 2").assertIsDisplayed()
+        shot("9-selection")
+        compose.onNodeWithContentDescription("Поширити вибрані").performClick()
+        assertEquals(listOf("a", "c"), shared.map { it.title })
+        compose.onNodeWithContentDescription("В архів").performClick()
+        compose.onNodeWithText("7Z").performClick()
+        shot("10-archive")
+        compose.onNodeWithText("Надіслати").performClick()
+        assertEquals(Triple(2, ArchiveFormat.SevenZ, true), archived)
+        // Після архіву вибір скинуто; знову — всі, і видалити.
+        compose.onNodeWithText("b").performTouchInput { longClick() }
+        compose.onNodeWithContentDescription("Вибрати всі").performClick()
+        compose.onNodeWithContentDescription("Видалити вибрані").performClick()
+        shot("11-delete")
+        compose.onNodeWithText("Видалити").performClick()
+        assertEquals(3, deleted.size)
     }
 }

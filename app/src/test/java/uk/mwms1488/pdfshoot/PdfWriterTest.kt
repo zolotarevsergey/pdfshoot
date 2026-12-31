@@ -39,4 +39,18 @@ class PdfWriterTest {
         assertTrue(!File(file.path + ".tmp").exists())
         assertEquals(before, file.length())
     }
+
+    @Test
+    fun pagesAreReadBackAndReordered() {
+        val jpegs = listOf(jpeg(600, 800), jpeg(800, 600, gray = true), jpeg(300, 300))
+        val file = File("build/test-pdf/read.pdf").apply { parentFile.mkdirs(); delete() }
+        PdfWriter.write(jpegs, file)
+        for (i in jpegs.indices) assertTrue(jpegs[i].contentEquals(PdfWriter.image(file, i)))
+        assertEquals(null, PdfWriter.image(file, 3))
+        val other = File("build/test-pdf/other.pdf").apply { delete() }
+        PdfWriter.writePages(listOf(PdfWriter.Source(270) { PdfWriter.image(file, 2)!! }, PdfWriter.Source { jpegs[0] }), other)
+        assertEquals(listOf(270, 0), PdfWriter.rotations(other))
+        assertTrue(jpegs[2].contentEquals(PdfWriter.image(other, 0)))
+        assertTrue(jpegs[0].contentEquals(PdfWriter.image(other, 1)))
+    }
 }

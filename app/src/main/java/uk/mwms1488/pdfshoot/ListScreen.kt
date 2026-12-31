@@ -4,7 +4,14 @@ import android.graphics.Bitmap
 import android.text.format.DateUtils
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.RadioButton
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.semantics.Role
+import java.io.File
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -77,20 +84,55 @@ fun ListScreen(
     onShareLink: () -> Unit,
     onCheckUpdate: () -> Unit,
     onOpen: (Doc) -> Unit,
-    onShare: (Doc) -> Unit,
+    onShare: (List<Doc>) -> Unit,
     onPrint: (Doc) -> Unit,
     onRename: (Doc, String) -> Unit,
-    onDelete: (Doc) -> Unit,
+    onDelete: (List<Doc>) -> Unit,
+    onArchive: (List<Doc>, title: String, format: ArchiveFormat, send: Boolean) -> Unit,
 ) {
     var renaming by remember { mutableStateOf<Doc?>(null) }
-    var deleting by remember { mutableStateOf<Doc?>(null) }
+    var deleting by remember { mutableStateOf<List<Doc>>(emptyList()) }
+    var archiving by remember { mutableStateOf<List<Doc>>(emptyList()) }
+    // Вибрані документи (шляхи). Вибір починається довгим дотиком або з меню.
+    var picked by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selecting by remember { mutableStateOf(false) }
+    val chosen = docs.orEmpty().filter { it.file.path in picked }
+    fun endSelection() {
+        selecting = false
+        picked = emptySet()
+    }
+    fun toggle(doc: Doc) {
+        picked = if (doc.file.path in picked) picked - doc.file.path else picked + doc.file.path
+        selecting = picked.isNotEmpty()
+    }
+    BackHandler(enabled = selecting) { endSelection() }
     var appMenu by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            if (selecting) TopAppBar(
+                title = { Text(if (chosen.isEmpty()) "Виберіть" else "Вибрано: ${chosen.size}", maxLines = 1) },
+                navigationIcon = {
+                    IconButton(onClick = ::endSelection) { Icon(painterResource(R.drawable.ic_close), contentDescription = "Скасувати вибір") }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                actions = {
+                    IconButton(onClick = {
+                        picked = if (chosen.size == docs.orEmpty().size) emptySet() else docs.orEmpty().map { it.file.path }.toSet()
+                    }) { Icon(painterResource(R.drawable.ic_select_all), contentDescription = "Вибрати всі") }
+                    IconButton(enabled = chosen.isNotEmpty(), onClick = { onShare(chosen) }) {
+                        Icon(painterResource(R.drawable.ic_share), contentDescription = "Поширити вибрані")
+                    }
+                    IconButton(enabled = chosen.isNotEmpty(), onClick = { archiving = chosen }) {
+                        Icon(painterResource(R.drawable.ic_archive), contentDescription = "В архів")
+                    }
+                    IconButton(enabled = chosen.isNotEmpty(), onClick = { deleting = chosen }) {
+                        Icon(painterResource(R.drawable.ic_delete), contentDescription = "Видалити вибрані")
+                    }
+                },
+            ) else TopAppBar(
                 title = { Text("Скани") },
                 scrollBehavior = scrollBehavior,
                 actions = {
@@ -98,6 +140,11 @@ fun ListScreen(
                         Icon(painterResource(R.drawable.ic_more), contentDescription = "Меню")
                     }
                     DropdownMenu(expanded = appMenu, onDismissRequest = { appMenu = false }) {
+                        if (!docs.isNullOrEmpty()) DropdownMenuItem(
+                            text = { Text("Вибрати кілька") },
+                            leadingIcon = { Icon(painterResource(R.drawable.ic_select_all), contentDescription = null) },
+                            onClick = { appMenu = false; selecting = true },
+                        )
                         DropdownMenuItem(
                             text = { Text("Поділитися застосунком (APK)") },
                             leadingIcon = { Icon(painterResource(R.drawable.ic_share), contentDescription = null) },
@@ -128,7 +175,7 @@ fun ListScreen(
         },
         floatingActionButton = {
             // На порожньому екрані кнопка вже є посередині — другу не показуємо.
-            if (!docs.isNullOrEmpty()) {
+            if (!docs.isNullOrEmpty() && !selecting) {
                 ExtendedFloatingActionButton(
                     onClick = onScan,
                     icon = { Icon(painterResource(R.drawable.ic_camera), contentDescription = null) },
@@ -151,11 +198,15 @@ fun ListScreen(
                 items(docs, key = { it.file.path }) { doc ->
                     DocRow(
                         doc = doc,
-                        onOpen = { onOpen(doc) },
-                        onShare = { onShare(doc) },
+                        selecting = selecting,
+                        selected = doc.file.path in picked,
+                        onOpen = { if (selecting) toggle(doc) else onOpen(doc) },
+                        onLongPress = { toggle(doc) },
+                        onShare = { onShare(listOf(doc)) },
                         onPrint = { onPrint(doc) },
                         onRename = { renaming = doc },
-                        onDelete = { deleting = doc },
+                        onArchive = { archiving = listOf(doc) },
+                        onDelete = { deleting = listOf(doc) },
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -168,7 +219,7 @@ fun ListScreen(
                     Row(Modifier.padding(24.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(28.dp))
                         Spacer(Modifier.width(16.dp))
-                        Text("Зберігаю PDF…")
+                        Text("Зачекайте…")
                     }
                 }
             }
@@ -186,18 +237,37 @@ fun ListScreen(
         )
     }
 
-    deleting?.let { doc ->
+    if (archiving.isNotEmpty()) {
+        ArchiveDialog(
+            files = archiving.map { it.file },
+            onDismiss = { archiving = emptyList() },
+            onConfirm = { title, format, send ->
+                onArchive(archiving, title, format, send)
+                archiving = emptyList()
+                endSelection()
+            },
+        )
+    }
+
+    if (deleting.isNotEmpty()) {
         AlertDialog(
-            onDismissRequest = { deleting = null },
-            title = { Text("Видалити скан?") },
-            text = { Text("«${doc.title}» буде видалено назавжди.") },
+            onDismissRequest = { deleting = emptyList() },
+            title = { Text(if (deleting.size == 1) "Видалити скан?" else "Видалити скани: ${deleting.size}?") },
+            text = {
+                Text(
+                    if (deleting.size == 1) "«${deleting[0].title}» буде видалено назавжди."
+                    else deleting.take(5).joinToString("\n") { "• ${it.title}" } +
+                        (if (deleting.size > 5) "\n…і ще ${deleting.size - 5}" else "") + "\n\nЇх буде видалено назавжди.",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
-                    deleting = null
-                    onDelete(doc)
+                    onDelete(deleting)
+                    deleting = emptyList()
+                    endSelection()
                 }) { Text("Видалити", color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Скасувати") } },
+            dismissButton = { TextButton(onClick = { deleting = emptyList() }) { Text("Скасувати") } },
         )
     }
 }
@@ -234,13 +304,60 @@ private fun EmptyState(onScan: () -> Unit, modifier: Modifier = Modifier) {
     }
 }
 
+/** Назва й формат архіву; далі — надіслати комусь чи зберегти на телефон. */
+@Composable
+private fun ArchiveDialog(files: List<File>, onDismiss: () -> Unit, onConfirm: (String, ArchiveFormat, send: Boolean) -> Unit) {
+    var title by remember { mutableStateOf(Archive.defaultTitle(files)) }
+    var format by remember { mutableStateOf(ArchiveFormat.Zip) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (files.size == 1) "В архів" else "В архів: ${pagesLabel(files.size, "файл", "файли", "файлів")}") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Назва архіву") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                for (f in ArchiveFormat.available) {
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                            .selectable(selected = f == format, role = Role.RadioButton) { format = f }.padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = f == format, onClick = null, modifier = Modifier.padding(horizontal = 8.dp))
+                        Column {
+                            Text(f.label)
+                            Text(f.note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = title.isNotBlank(), onClick = { onConfirm(title, format, true) }) { Text("Надіслати") }
+        },
+        dismissButton = {
+            TextButton(enabled = title.isNotBlank(), onClick = { onConfirm(title, format, false) }) { Text("Зберегти на телефон") }
+        },
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DocRow(
     doc: Doc,
+    selecting: Boolean,
+    selected: Boolean,
     onOpen: () -> Unit,
+    onLongPress: () -> Unit,
     onShare: () -> Unit,
     onPrint: () -> Unit,
     onRename: () -> Unit,
+    onArchive: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -253,7 +370,10 @@ private fun DocRow(
     }
 
     Row(
-        modifier = modifier.fillMaxWidth().clickable(onClick = onOpen).padding(start = 16.dp, top = 10.dp, bottom = 10.dp),
+        modifier = modifier.fillMaxWidth()
+            .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+            .combinedClickable(onLongClickLabel = "Вибрати", onLongClick = onLongPress, onClick = onOpen)
+            .padding(start = 16.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -284,6 +404,10 @@ private fun DocRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (selecting) {
+            Checkbox(checked = selected, onCheckedChange = { onOpen() }, modifier = Modifier.padding(end = 8.dp))
+            return@Row
+        }
         IconButton(onClick = onShare) { Icon(painterResource(R.drawable.ic_share), contentDescription = "Поширити") }
         Box {
             IconButton(onClick = { menu = true }) { Icon(painterResource(R.drawable.ic_more), contentDescription = "Ще") }
@@ -297,6 +421,11 @@ private fun DocRow(
                     text = { Text("Перейменувати") },
                     leadingIcon = { Icon(painterResource(R.drawable.ic_edit), contentDescription = null) },
                     onClick = { menu = false; onRename() },
+                )
+                DropdownMenuItem(
+                    text = { Text("В архів") },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_archive), contentDescription = null) },
+                    onClick = { menu = false; onArchive() },
                 )
                 DropdownMenuItem(
                     text = { Text("Видалити") },
@@ -341,12 +470,12 @@ fun RenameDialog(
     )
 }
 
-private fun pagesLabel(n: Int): String {
+private fun pagesLabel(n: Int, one: String = "сторінка", few: String = "сторінки", many: String = "сторінок"): String {
     val word = when {
-        n % 100 in 11..14 -> "сторінок"
-        n % 10 == 1 -> "сторінка"
-        n % 10 in 2..4 -> "сторінки"
-        else -> "сторінок"
+        n % 100 in 11..14 -> many
+        n % 10 == 1 -> one
+        n % 10 in 2..4 -> few
+        else -> many
     }
     return "$n $word"
 }

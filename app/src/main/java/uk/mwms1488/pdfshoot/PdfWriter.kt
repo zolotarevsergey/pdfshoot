@@ -11,27 +11,33 @@ import java.util.Locale
  * Це швидко й без втрати якості, а файл виходить не більший за самі знімки.
  *
  * Розкладка об'єктів стала: 1 — каталог, 2 — список сторінок, далі по три на сторінку
- * (3+3k — сторінка, 4+3k — знімок, 5+3k — вміст). На неї спираються [rotations] і [setRotations].
+ * (3+3k — сторінка, 4+3k — знімок, 5+3k — вміст). На неї спираються [rotations], [setRotations] і [image].
  */
 object PdfWriter {
     private const val PAGE_WIDTH = 595f // A4 у пунктах; висота — за пропорцією знімка
 
-    fun write(jpegs: List<ByteArray>, target: File) {
-        require(jpegs.isNotEmpty()) { "Немає сторінок" }
+    /** Сторінка нового файлу. Знімок читається, коли до нього дійде черга: увесь документ у пам'яті не лежить. */
+    class Source(val rotation: Int = 0, val read: () -> ByteArray)
+
+    fun write(jpegs: List<ByteArray>, target: File) = writePages(jpegs.map { Source { it } }, target)
+
+    fun writePages(pages: List<Source>, target: File) {
+        require(pages.isNotEmpty()) { "Немає сторінок" }
         val tmp = File(target.parentFile, target.name + ".tmp")
         try {
             Out(BufferedOutputStream(tmp.outputStream(), 1 shl 16)).use { out ->
-                val offsets = LongArray(3 + jpegs.size * 3)
+                val offsets = LongArray(3 + pages.size * 3)
                 out.text("%PDF-1.4\n%âãÏÓ\n")
 
                 offsets[1] = out.position
                 out.text("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
 
                 offsets[2] = out.position
-                val kids = jpegs.indices.joinToString(" ") { "${3 + it * 3} 0 R" }
-                out.text("2 0 obj\n<< /Type /Pages /Count ${jpegs.size} /Kids [$kids] >>\nendobj\n")
+                val kids = pages.indices.joinToString(" ") { "${3 + it * 3} 0 R" }
+                out.text("2 0 obj\n<< /Type /Pages /Count ${pages.size} /Kids [$kids] >>\nendobj\n")
 
-                jpegs.forEachIndexed { k, jpeg ->
+                pages.forEachIndexed { k, source ->
+                    val jpeg = source.read()
                     val info = jpegInfo(jpeg)
                     val page = 3 + k * 3
                     val h = PAGE_WIDTH * info.height / info.width
@@ -40,7 +46,7 @@ object PdfWriter {
                     offsets[page] = out.position
                     // «/Rotate» — одразу на початку й рівно три знаки: поворот потім правиться на місці.
                     out.text(
-                        "$page 0 obj\n<< /Type /Page /Rotate 0   /Parent 2 0 R /MediaBox [0 0 595 $size] " +
+                        "$page 0 obj\n<< /Type /Page /Rotate ${angle(source.rotation)} /Parent 2 0 R /MediaBox [0 0 595 $size] " +
                             "/Resources << /XObject << /Im0 ${page + 1} 0 R >> >> /Contents ${page + 2} 0 R >>\nendobj\n"
                     )
 
@@ -94,7 +100,7 @@ object PdfWriter {
                 for ((page, degrees) in rotations) {
                     require(page in 0 until layout.pages)
                     raf.seek(rotateField(raf, layout, page))
-                    raf.write((((degrees % 360) + 360) % 360).toString().padEnd(3).toByteArray(Charsets.ISO_8859_1))
+                    raf.write(angle(degrees).toByteArray(Charsets.ISO_8859_1))
                 }
                 raf.fd.sync()
             }
@@ -104,6 +110,31 @@ object PdfWriter {
             tmp.delete()
             false
         }
+    }
+
+    private fun angle(degrees: Int) = (((degrees % 360) + 360) % 360).toString().padEnd(3)
+
+    /** Знімок сторінки [page] — байти JPEG, як їх було покладено; null — файл записаний не нами. */
+    fun image(file: File, page: Int): ByteArray? = runCatching {
+        RandomAccessFile(file, "r").use { raf ->
+            val layout = layout(raf)
+            require(page in 0 until layout.pages)
+            val at = objectAt(raf, layout, 4 + page * 3)
+            val head = ByteArray(320)
+            raf.seek(at)
+            val text = latin(head, raf.read(head))
+            check(text.contains("/Filter /DCTDecode"))
+            val length = text.substringAfter("/Length ").substringBefore(' ').toInt()
+            raf.seek(at + text.indexOf("stream\n") + 7)
+            ByteArray(length).also { raf.readFully(it) }
+        }
+    }.getOrNull()
+
+    private fun objectAt(raf: RandomAccessFile, layout: Layout, number: Int): Long {
+        val entry = ByteArray(10)
+        raf.seek(layout.entries + 20L * number)
+        raf.readFully(entry)
+        return latin(entry).toLong()
     }
 
     /** Де в файлі таблиця адрес об'єктів і скільки сторінок. */
@@ -125,10 +156,7 @@ object PdfWriter {
 
     /** Позиція трьох знаків кута «/Rotate» у словнику сторінки [page]. */
     private fun rotateField(raf: RandomAccessFile, layout: Layout, page: Int): Long {
-        val entry = ByteArray(10)
-        raf.seek(layout.entries + 20L * (3 + page * 3))
-        raf.readFully(entry)
-        val objectAt = latin(entry).toLong()
+        val objectAt = objectAt(raf, layout, 3 + page * 3)
         val start = ByteArray(96)
         raf.seek(objectAt)
         val text = latin(start, raf.read(start))
@@ -140,10 +168,10 @@ object PdfWriter {
     private fun latin(bytes: ByteArray, length: Int = bytes.size) =
         String(bytes, 0, length.coerceAtLeast(0), Charsets.ISO_8859_1)
 
-    private class JpegInfo(val width: Int, val height: Int, val colorSpace: String)
+    class JpegInfo(val width: Int, val height: Int, val colorSpace: String)
 
     /** Розмір і кількість каналів — із заголовка JPEG (маркер SOF), без розпакування знімка. */
-    private fun jpegInfo(b: ByteArray): JpegInfo {
+    fun jpegInfo(b: ByteArray): JpegInfo {
         fun u8(i: Int) = b[i].toInt() and 0xFF
         fun u16(i: Int) = (u8(i) shl 8) or u8(i + 1)
         require(b.size > 4 && u8(0) == 0xFF && u8(1) == 0xD8) { "Знімок не JPEG" }

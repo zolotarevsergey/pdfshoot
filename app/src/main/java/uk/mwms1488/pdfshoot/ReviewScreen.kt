@@ -87,6 +87,8 @@ fun ReviewScreen(
     onSave: () -> Unit,
 ) {
     val pages = session.pages
+    // Виправлення однієї сторінки документа: ні додавати, ні видаляти тут нічого.
+    val fixing = session.purpose is Purpose.Fix
     // Порожньо — щойно збережено (екран ще зникає в анімації): нікуди не переходимо самі.
     if (pages.isEmpty()) return
     BackHandler(onBack = onBack)
@@ -99,10 +101,10 @@ fun ReviewScreen(
             TopAppBar(
                 title = { Text(if (pages.size == 1) "Сторінка" else "Сторінка ${pager.currentPage + 1} з ${pages.size}") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(painterResource(R.drawable.ic_back), contentDescription = "До камери") }
+                    IconButton(onClick = onBack) { Icon(painterResource(R.drawable.ic_back), contentDescription = if (fixing) "До меж" else "До камери") }
                 },
                 actions = {
-                    IconButton(onClick = {
+                    if (!fixing) IconButton(onClick = {
                         val last = pages.size == 1
                         session.remove(current.id)
                         if (last) onAdd() // остання сторінка — назад до камери
@@ -141,14 +143,21 @@ fun ReviewScreen(
                         Action(R.drawable.ic_rotate, "Повернути") {
                             session.update(current.id) { it.copy(turn = (it.turn + 90) % 360) }
                         }
-                        Action(R.drawable.ic_add, "Ще сторінка", onAdd)
+                        if (!fixing) Action(R.drawable.ic_add, "Ще сторінка", onAdd)
                     }
                     Spacer(Modifier.height(8.dp))
                     val ready = session.allReady
                     Button(onClick = onSave, enabled = ready && !saving, modifier = Modifier.fillMaxWidth().height(52.dp)) {
                         when {
                             saving -> Text("Зберігаю…")
-                            ready -> Text(if (pages.size == 1) "Зберегти PDF" else "Зберегти PDF · ${pages.size} стор.")
+                            ready -> Text(
+                                when (val what = session.purpose) {
+                                    is Purpose.Fix -> if (what.direct) "Зберегти" else "Застосувати"
+                                    is Purpose.Replace -> "Замінити сторінку"
+                                    is Purpose.Insert -> if (pages.size == 1) "Додати до документа" else "Додати до документа · ${pages.size} стор."
+                                    Purpose.NewScan -> if (pages.size == 1) "Зберегти PDF" else "Зберегти PDF · ${pages.size} стор."
+                                },
+                            )
                             else -> {
                                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                                 Spacer(Modifier.size(10.dp))

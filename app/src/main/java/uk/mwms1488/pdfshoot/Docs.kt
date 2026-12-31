@@ -42,10 +42,14 @@ object Docs {
     /** Збирає PDF із готових сторінок (JPEG). Зайнята назва отримує « (2)», « (3)»… */
     fun save(context: Context, pages: List<File>, title: String): File {
         val jpegs = pages.map { it.readBytes() }
-        val target = freeName(dir(context), cleanTitle(title).ifEmpty { defaultTitle() })
+        val target = newFile(context, title)
         PdfWriter.write(jpegs, target)
         return target
     }
+
+    /** Вільне місце серед сканів під назву [title]. */
+    fun newFile(context: Context, title: String): File =
+        freeName(dir(context), cleanTitle(title).ifEmpty { defaultTitle() })
 
     /** Перейменовує; null — якщо назва порожня або вже зайнята. */
     fun rename(file: File, newTitle: String): File? {
@@ -57,16 +61,24 @@ object Docs {
         return if (file.renameTo(target)) target else null
     }
 
-    fun share(context: Context, file: File) {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-        val send = Intent(Intent.ACTION_SEND)
-            .setType("application/pdf")
-            .putExtra(Intent.EXTRA_STREAM, uri)
-            .putExtra(Intent.EXTRA_SUBJECT, file.nameWithoutExtension)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        // ClipData потрібен, щоб вікно «Поширити» показало прев'ю й отримало право читати файл.
-        send.clipData = android.content.ClipData.newRawUri(file.name, uri)
-        context.startActivity(Intent.createChooser(send, "Поширити PDF"))
+    fun share(context: Context, file: File) = share(context, listOf(file), "application/pdf", "Поширити PDF")
+
+    /** Один чи кілька файлів — у вікно «Поширити»: месенджери, пошта, диск. */
+    fun share(context: Context, files: List<File>, type: String, heading: String) {
+        val uris = files.map { FileProvider.getUriForFile(context, "${context.packageName}.files", it) }
+        val send = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND)
+                .putExtra(Intent.EXTRA_STREAM, uris[0])
+                .putExtra(Intent.EXTRA_SUBJECT, files[0].nameWithoutExtension)
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+        }
+        send.setType(type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // ClipData потрібен, щоб вікно «Поширити» показало прев'ю й отримало право читати файли.
+        send.clipData = android.content.ClipData.newRawUri(files[0].name, uris[0]).apply {
+            uris.drop(1).forEach { addItem(android.content.ClipData.Item(it)) }
+        }
+        context.startActivity(Intent.createChooser(send, heading))
     }
 
     /** Копія встановленого APK у кеші — з назвою, зрозумілою одержувачу. */
@@ -124,7 +136,7 @@ object Docs {
         file.copyTo(freeName(dir(context), cleanTitle(file.nameWithoutExtension).ifEmpty { defaultTitle() }))
 
     /** Прибирає знаки, яких не можна мати в назві файлу. */
-    private fun cleanTitle(title: String): String =
+    fun cleanTitle(title: String): String =
         title.replace(Regex("""[/\\:*?"<>|\n\r]"""), " ").trim().trim('.').trim()
 
     private fun freeName(dir: File, base: String): File {

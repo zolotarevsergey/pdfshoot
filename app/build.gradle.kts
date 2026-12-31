@@ -20,8 +20,8 @@ android {
         // Android 6.0 — найстарший, на якому працюють CameraX і Compose.
         minSdk = 23
         targetSdk = 36
-        versionCode = 11
-        versionName = "1.9.1"
+        versionCode = 12
+        versionName = "1.10"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // OpenCV — нативна бібліотека: лише архітектури телефонів (і емулятора на Mac), без x86.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
@@ -56,8 +56,18 @@ android {
 
     buildFeatures { compose = true }
 
+    // Тести — на всіх ядрах; пам'ять на процес така, щоб усі разом вміщались у машину.
+    testOptions.unitTests.all {
+        it.maxParallelForks = Runtime.getRuntime().availableProcessors()
+        it.maxHeapSize = "1g"
+    }
+
     // Нативні бібліотеки в APK стиснуті: файл, що качається для оновлення, удвічі менший.
-    packaging { jniLibs { useLegacyPackaging = true } }
+    packaging {
+        jniLibs { useLegacyPackaging = true }
+        // Таблиці постквантових шифрів (4 МБ) із залежності PdfBox: у PDF таких шифрів немає.
+        resources { excludes += "org/bouncycastle/pqc/**" }
+    }
 }
 
 dependencies {
@@ -76,6 +86,11 @@ dependencies {
     implementation("androidx.exifinterface:exifinterface:1.4.1")
     // Розпізнавання тексту для пошуку: ML Kit не знає кирилиці, Tesseract — знає (укр + англ).
     implementation("com.github.adaptech-cz.Tesseract4Android:tesseract4android:4.8.0")
+    // Редагування сторінок чужих PDF: свої файли перезбирає PdfWriter, а в чужих — довільна структура.
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    // Архіви 7Z і TAR.GZ (ZIP уміє сама Java).
+    implementation("org.apache.commons:commons-compress:1.28.0")
+    implementation("org.tukaani:xz:1.10")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")

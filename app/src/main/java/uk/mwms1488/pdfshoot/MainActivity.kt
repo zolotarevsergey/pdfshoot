@@ -5,6 +5,9 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.activity.enableEdgeToEdge
@@ -123,7 +126,7 @@ private fun App(onExit: () -> Unit) {
 
     /** З камери назад: зняте не губимо мовчки. */
     fun closeCamera() {
-        if (session.pages.isEmpty()) session.screen = Screen.List else discarding = true
+        if (session.pages.isEmpty()) session.leaveScan() else discarding = true
     }
 
     naming?.let { proposed ->
@@ -141,14 +144,13 @@ private fun App(onExit: () -> Unit) {
         val n = session.pages.size
         AlertDialog(
             onDismissRequest = { discarding = false },
-            title = { Text("Скасувати скан?") },
+            title = { Text(if (session.purpose == Purpose.NewScan) "Скасувати скан?" else "Не додавати зняте?") },
             text = { Text("Знято сторінок: $n. Їх не буде збережено.") },
             confirmButton = {
                 TextButton(onClick = {
                     discarding = false
-                    session.clear()
-                    session.screen = Screen.List
-                }) { Text("Скасувати скан") }
+                    session.leaveScan()
+                }) { Text(if (session.purpose == Purpose.NewScan) "Скасувати скан" else "Не додавати") }
             },
             dismissButton = {
                 TextButton(onClick = {
@@ -168,6 +170,64 @@ private fun App(onExit: () -> Unit) {
 
     fun print(file: File) {
         if (!Printing.print(context, file)) Toast.makeText(context, "Друк недоступний", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Сторінки документа, що редагується, — у файл; далі показуємо його. */
+    fun saveEdit() {
+        val before = session.edit ?: return
+        saving = true
+        scope.launch {
+            val saved = runCatching { session.saveEdit() }
+            saving = false
+            saved.onSuccess {
+                version++ // мініатюра в списку перемалюється
+                session.screen = Screen.Viewer(it.path)
+                Toast.makeText(context, if (before.external) "Збережено до сканів" else "Збережено", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                if (session.screen !is Screen.Pages) session.screen = Screen.Pages(before.path, before.external)
+                Toast.makeText(context, "Не вдалося зберегти: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /** Редагувати [path]: усі сторінки або одразу межі сторінки [crop]. */
+    fun edit(path: String, external: Boolean, crop: Int? = null) {
+        // Камера й сторінки зайняті: PDF відкрито з іншої програми посеред сканування.
+        if (session.pages.isNotEmpty() || session.purpose != Purpose.NewScan) {
+            Toast.makeText(context, "Спершу завершіть чи скасуйте почате сканування", Toast.LENGTH_LONG).show()
+            return
+        }
+        scope.launch {
+            session.closeEdit()
+            val ok = session.openEdit(path, external) && (crop == null || session.fix(crop.toLong(), direct = true))
+            if (!ok) Toast.makeText(context, "Не вдалося відкрити сторінку", Toast.LENGTH_SHORT).show()
+            else if (crop == null) session.screen = Screen.Pages(path, external)
+        }
+    }
+
+    // Архів, для якого обирається місце на телефоні.
+    var archivePath by rememberSaveable { mutableStateOf<String?>(null) }
+    val archiveSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val archive = archivePath?.let(::File)
+        archivePath = null
+        if (uri != null && archive != null) scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.openOutputStream(uri)!!.use { out -> archive.inputStream().use { it.copyTo(out) } } }.isSuccess
+            }
+            Toast.makeText(context, if (ok) "Архів збережено" else "Не вдалося зберегти архів", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun archive(docs: List<Doc>, title: String, format: ArchiveFormat, send: Boolean) {
+        saving = true
+        scope.launch {
+            val made = withContext(Dispatchers.IO) { runCatching { Archive.create(context, docs.map { it.file }, title, format) } }
+            saving = false
+            made.onSuccess {
+                if (send) Docs.share(context, listOf(it), format.mime, "Надіслати архів")
+                else { archivePath = it.path; archiveSaver.launch(it.name) }
+            }.onFailure { Toast.makeText(context, "Не вдалося створити архів: ${it.message}", Toast.LENGTH_LONG).show() }
+        }
     }
 
     AnimatedContent(
@@ -204,7 +264,8 @@ private fun App(onExit: () -> Unit) {
                     }
                 },
                 onOpen = { session.screen = Screen.Viewer(it.file.path) },
-                onShare = { Docs.share(context, it.file) },
+                onShare = { list -> Docs.share(context, list.map { it.file }, "application/pdf", "Поширити PDF") },
+                onArchive = ::archive,
                 onPrint = { print(it.file) },
                 onRename = { doc, title ->
                     OcrIndex.forget(doc.file) // текст за вмістом — новий шлях підхопить зроблене
@@ -212,9 +273,11 @@ private fun App(onExit: () -> Unit) {
                     if (renamed == null) Toast.makeText(context, "Така назва вже є або вона порожня", Toast.LENGTH_SHORT).show()
                     else version++
                 },
-                onDelete = {
-                    OcrIndex.forget(it.file)
-                    it.file.delete()
+                onDelete = { list ->
+                    for (doc in list) {
+                        OcrIndex.forget(doc.file)
+                        doc.file.delete()
+                    }
                     version++
                 },
             )
@@ -229,21 +292,34 @@ private fun App(onExit: () -> Unit) {
                 session = session,
                 startIndex = target.index,
                 saving = saving,
-                onBack = { session.screen = Screen.Camera },
+                onBack = {
+                    session.screen = session.pages.firstOrNull()?.takeIf { session.purpose is Purpose.Fix }?.let { Screen.Crop(it.id) } ?: Screen.Camera
+                },
                 onAdd = { session.screen = Screen.Camera },
                 onCrop = { session.screen = Screen.Crop(it) },
-                onSave = { naming = Docs.defaultTitle() },
+                onSave = {
+                    val what = session.purpose
+                    if (what == Purpose.NewScan) naming = Docs.defaultTitle()
+                    else scope.launch {
+                        runCatching { session.applyToEdit() }
+                            .onSuccess { if (what is Purpose.Fix && what.direct) saveEdit() }
+                            .onFailure { Toast.makeText(context, "Не вдалося: ${it.message}", Toast.LENGTH_LONG).show() }
+                    }
+                },
             )
 
             is Screen.Crop -> {
                 val page = session.page(target.id)
                 val index = session.pages.indexOfFirst { it.id == target.id }.coerceAtLeast(0)
                 if (page == null) {
-                    LaunchedEffect(Unit) { session.screen = Screen.Review(0) }
+                    // Екран ще зникає в анімації (сторінку закрито) — нікуди не переходимо; інакше
+                    // Android вивантажив застосунок і знімка вже немає.
+                    LaunchedEffect(Unit) { if (session.screen == target) session.leaveScan() }
                 } else {
                     CropScreen(
                         page = page,
-                        onCancel = { session.screen = Screen.Review(index) },
+                        // Обрізання старої сторінки починається з меж: «Скасувати» — назад у документ.
+                        onCancel = { if (session.purpose is Purpose.Fix) session.leaveScan() else session.screen = Screen.Review(index) },
                         onDone = { quad ->
                             session.update(page.id) { it.copy(quad = quad) }
                             session.screen = Screen.Review(index)
@@ -254,8 +330,6 @@ private fun App(onExit: () -> Unit) {
 
             is Screen.Viewer -> {
                 val file = File(target.path)
-                // Повертати сторінки вміємо лише у файлах, записаних нами.
-                val ours = remember(file) { PdfWriter.rotations(file) != null }
                 ViewerScreen(
                     file = file,
                     onBack = {
@@ -264,7 +338,19 @@ private fun App(onExit: () -> Unit) {
                     },
                     onShare = { Docs.share(context, file) },
                     onPrint = { print(file) },
-                    onRotate = if (ours) ({ session.screen = Screen.Pages(file.path) }) else null,
+                    onRename = { title ->
+                        OcrIndex.forget(file) // текст за вмістом — новий шлях підхопить зроблене
+                        val renamed = Docs.rename(file, title)
+                        if (renamed == null) {
+                            OcrIndex.open(context, file)
+                            Toast.makeText(context, "Така назва вже є або вона порожня", Toast.LENGTH_SHORT).show()
+                        } else {
+                            version++
+                            session.screen = target.copy(path = renamed.path)
+                        }
+                    },
+                    onPages = { edit(file.path, target.external) },
+                    onCrop = { page -> edit(file.path, target.external, crop = page) },
                     onKeep = if (!target.external) null else ({
                         scope.launch {
                             runCatching { withContext(Dispatchers.IO) { Docs.keep(context, file) } }
@@ -280,15 +366,29 @@ private fun App(onExit: () -> Unit) {
                 )
             }
 
-            is Screen.Pages -> PagesScreen(
-                file = File(target.path),
-                onClose = { session.screen = Screen.Viewer(target.path) },
-                onSaved = {
-                    version++ // мініатюра в списку перемалюється
-                    session.screen = Screen.Viewer(target.path)
-                    Toast.makeText(context, "Збережено", Toast.LENGTH_SHORT).show()
-                },
-            )
+            is Screen.Pages -> {
+                // Зміни могли загубитись (Android вивантажив застосунок) — тоді з файлу.
+                LaunchedEffect(target.path) { if (!saving) session.openEdit(target.path, target.external) }
+                PagesScreen(
+                    edit = session.edit?.takeIf { it.path == target.path },
+                    saving = saving,
+                    actions = PageActions(
+                        onCrop = { page -> scope.launch { if (!session.fix(page.id, direct = false)) Toast.makeText(context, "Не вдалося відкрити сторінку", Toast.LENGTH_SHORT).show() } },
+                        onAutoFix = { ids ->
+                            session.autoFix(ids) { failed ->
+                                if (failed > 0) Toast.makeText(context, "Не вдалося виправити сторінок: $failed", Toast.LENGTH_LONG).show()
+                            }
+                        },
+                        onReplace = { session.shootFor(Purpose.Replace(it.id)) },
+                        onInsert = { session.shootFor(Purpose.Insert(it)) },
+                    ),
+                    onClose = {
+                        session.closeEdit()
+                        session.screen = Screen.Viewer(target.path, target.external)
+                    },
+                    onSave = ::saveEdit,
+                )
+            }
         }
     }
 }

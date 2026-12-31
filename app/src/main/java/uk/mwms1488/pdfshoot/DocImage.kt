@@ -198,6 +198,38 @@ object DocImage {
         return detect(mat).also { mat.release() }
     }
 
+    /** Готова сторінка без смужок сторонніх речей уздовж країв; [Quad.Full] — їх немає. */
+    fun leftovers(file: File, rotation: Int): Quad {
+        val mat = decode(file, rotation, maxSide = 1200)
+        return trim(mat, Quad.Full).also { mat.release() }
+    }
+
+    /**
+     * Краї аркуша на сторінці готового PDF; null — вона вже обрізана. На такій сторінці найпомітніші
+     * краї — рамка таблиці, тож знайдене береться, лише коли навколо нього не той самий білий папір.
+     */
+    fun detectInPage(file: File, rotation: Int): Quad? {
+        val mat = decode(file, rotation, maxSide = 1200)
+        try {
+            trim(mat, Quad.Full).let { if (it != Quad.Full) return it }
+            val quad = detect(mat) ?: return null
+            val gray = Mat()
+            Imgproc.resize(mat, gray, Size(200.0, 200.0), 0.0, 0.0, Imgproc.INTER_AREA)
+            if (gray.channels() != 1) Imgproc.cvtColor(gray, gray, Imgproc.COLOR_BGR2GRAY)
+            val mask = Mat.zeros(gray.size(), CvType.CV_8U)
+            val shape = MatOfPoint(*quad.corners.map { Point(it.x * 200.0, it.y * 200.0) }.toTypedArray())
+            Imgproc.fillConvexPoly(mask, shape, Scalar.all(255.0))
+            val light = bytes(gray); val inside = bytes(mask)
+            gray.release(); mask.release(); shape.release()
+            // Яскравість паперу — верхня чверть: текст і лінії на неї не впливають.
+            fun paper(within: Boolean) = light.indices.filter { (inside[it].toInt() != 0) == within }
+                .map { light[it].toInt() and 0xFF }.sorted().let { if (it.isEmpty()) 0 else it[it.size * 3 / 4] }
+            return quad.takeIf { paper(false) < 0.9 * paper(true) }
+        } finally {
+            mat.release()
+        }
+    }
+
     private fun warp(src: Mat, quad: Quad): Mat {
         val w = src.cols().toDouble()
         val h = src.rows().toDouble()
@@ -277,16 +309,28 @@ object DocImage {
         val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0))
         val dilated = Mat()
         Imgproc.dilate(small, dilated, kernel) // світле «з'їдає» темне, вужче за ядро
+        val wide = Mat()
+        Imgproc.GaussianBlur(dilated, wide, Size(0.0, 0.0), 6.0)
+        wide.convertTo(wide, CvType.CV_32F)
+        val coarse = paperSurface(wide)
+        // Сама лише «максимум-карта» розсуває світле: вузька темніша смуга між двома відблисками
+        // спалаху для неї майже не існувала й лишалась на папері сірою плямою. Тож світле повертаємо
+        // на місце (ерозія тим самим ядром), залишки щільного тексту й печаток прибирає медіана.
+        val framed = Mat()
+        Core.copyMakeBorder(dilated, framed, 9, 9, 9, 9, Core.BORDER_REPLICATE)
+        Imgproc.erode(framed, framed, kernel)
         kernel.release()
         val fine = Mat()
-        Imgproc.GaussianBlur(dilated, fine, Size(0.0, 0.0), 6.0)
+        framed.submat(9, 9 + dilated.rows(), 9, 9 + dilated.cols()).copyTo(fine)
+        framed.release()
+        Imgproc.medianBlur(fine, fine, 9)
+        Imgproc.GaussianBlur(fine, fine, Size(0.0, 0.0), 2.5)
         fine.convertTo(fine, CvType.CV_32F)
-        val coarse = paperSurface(fine)
         // Де дрібна оцінка набагато темніша за велику — там вміст (фото), а не тінь: беремо велику,
         // і фото лишається фото, а не вибілюється.
         val weight = Mat()
         Core.add(coarse, Scalar.all(1.0), weight)
-        Core.divide(fine, weight, weight)
+        Core.divide(wide, weight, weight)
         Core.subtract(weight, Scalar.all(0.62), weight)
         Core.multiply(weight, Scalar.all(1 / 0.15), weight)
         Core.min(weight, Scalar.all(1.0), weight)
@@ -306,10 +350,11 @@ object DocImage {
         Core.multiply(bg32, weight, bg32)
         Core.add(bg32, coarse, bg32)
         val bgSmall = Mat()
+        Core.max(bg32, Scalar.all(1.0), bg32)
         bg32.convertTo(bgSmall, CvType.CV_8U)
         val bg = Mat()
         Imgproc.resize(bgSmall, bg, img.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
-        listOf(small, fine, coarse, weight, bg32, bgSmall).forEach { it.release() }
+        listOf(small, wide, fine, coarse, weight, bg32, bgSmall).forEach { it.release() }
         return bg
     }
 
@@ -477,8 +522,7 @@ object DocImage {
         Core.divide(src, bg, out, 255.0)
         bg.release()
         levels(out, black = 20.0, white = 242.0)
-        sharpen(out, amount = 0.6, sigma = 1.1)
-        return out
+        return finish(out, amount = 0.6, sigma = 1.1)
     }
 
     private fun enhanceGray(src: Mat): Mat {
@@ -489,78 +533,535 @@ object DocImage {
         Core.divide(gray, bg, out, 255.0)
         gray.release(); bg.release()
         levels(out, black = 55.0, white = 232.0)
-        sharpen(out, amount = 0.8, sigma = 1.0)
-        return out
+        return finish(out, amount = 0.8, sigma = 1.0)
+    }
+
+    /** Сторінка з уже білим папером: чисті краї, рівні лінії, різкість. */
+    private fun finish(page: Mat, amount: Double, sigma: Double): Mat {
+        cleanEdges(page)
+        val straight = Straighten.apply(page)
+        if (straight != null) page.release()
+        return (straight ?: page).also { sharpen(it, amount, sigma) }
+    }
+
+    /**
+     * Вузька смуга вздовж країв сторінки: край столу, тінь аркуша, торець пачки паперів під ним — усе,
+     * що торкається краю сторінки й не заходить углиб, — стає білим. Те, що йде далі вглиб (таблиця до
+     * краю, підпис), — вміст, його не чіпаємо.
+     */
+    private fun cleanEdges(page: Mat) {
+        val f = 1600.0 / max(page.cols(), page.rows())
+        val small = Mat()
+        Imgproc.resize(page, small, Size(), f, f, Imgproc.INTER_AREA)
+        if (small.channels() != 1) Imgproc.cvtColor(small, small, Imgproc.COLOR_BGR2GRAY)
+        val dark = Mat()
+        Imgproc.threshold(small, dark, 242.0, 255.0, Imgproc.THRESH_BINARY_INV)
+        small.release()
+        val kill = Mat.zeros(dark.size(), CvType.CV_8U)
+        val band = (0.035 * 1600).roundToInt()
+        val join = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 13.0))
+        for (turn in 0 until 4) {
+            // Кожен край по черзі стає верхнім: сторінка й маска обертаються разом.
+            val cols = dark.cols()
+            val labels = Mat()
+            val count = Imgproc.connectedComponents(dark, labels, 8, CvType.CV_32S)
+            val lab = IntArray(band * cols).also { labels.get(0, 0, it) }
+            labels.release()
+            val deep = BooleanArray(count)
+            for (x in 0 until cols) deep[lab[(band - 1) * cols + x]] = true
+            val strip = Mat(band, cols, CvType.CV_8U)
+            strip.put(0, 0, ByteArray(band * cols) { if (lab[it] != 0 && !deep[lab[it]]) -1 else 0 })
+            Imgproc.morphologyEx(strip, strip, Imgproc.MORPH_CLOSE, join)
+            val parts = Mat(); val stats = Mat(); val centers = Mat()
+            val n = Imgproc.connectedComponentsWithStats(strip, parts, stats, centers, 8, CvType.CV_32S)
+            val s = IntArray(n * 5).also { stats.get(0, 0, it) }
+            val p = IntArray(band * cols).also { parts.get(0, 0, it) }
+            val bad = BooleanArray(n) { i ->
+                val top = s[i * 5 + 1]; val w = s[i * 5 + 2]; val h = s[i * 5 + 3]
+                val streak = w > 0.02 * cols && w < 0.6 * cols && h <= 5 + 0.03 * w
+                i != 0 && (top <= 2 || streak)
+            }
+            if (bad.any { it }) {
+                val mask = Mat(band, cols, CvType.CV_8U)
+                mask.put(0, 0, ByteArray(band * cols) { if (bad[p[it]]) -1 else 0 })
+                val area = kill.submat(0, band, 0, cols)
+                Core.bitwise_or(area, mask, area)
+                area.release(); mask.release()
+            }
+            listOf(strip, parts, stats, centers).forEach { it.release() }
+            Core.rotate(dark, dark, Core.ROTATE_90_CLOCKWISE)
+            Core.rotate(kill, kill, Core.ROTATE_90_CLOCKWISE)
+        }
+        join.release(); dark.release()
+        if (Core.countNonZero(kill) > 0) {
+            val grow = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
+            Imgproc.dilate(kill, kill, grow)
+            grow.release()
+            val full = Mat()
+            Imgproc.resize(kill, full, page.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
+            page.setTo(Scalar.all(255.0), full)
+            full.release()
+        }
+        kill.release()
     }
 
     // ---------- Пошук документа ----------
 
-    /** Кути документа на кадрі (BGR або сірий); null — не знайдено. */
-    fun detect(image: Mat): Quad? {
-        val gray = Mat()
-        if (image.channels() == 1) image.copyTo(gray)
-        else Imgproc.cvtColor(image, gray, Imgproc.COLOR_BGR2GRAY)
-        val f = 480.0 / max(gray.cols(), gray.rows())
+    /**
+     * Кути документа на кадрі (BGR або сірий); null — не знайдено.
+     *
+     * Кандидати — з контурів і з довгих прямих (коли на аркуші чи впритул до нього лежить щось іще,
+     * суцільного контуру немає). Перемагає той, чиї сторони лежать на справжніх краях, усередині
+     * якого — папір, а одразу зовні — щось інше: стіл, клавіатура, інший аркуш. Рамка таблиці теж
+     * має чіткі краї, але по обидва боки від неї той самий папір.
+     *
+     * [thorough] = false — для рамки наживо: без перебору прямих, утричі швидше.
+     */
+    fun detect(image: Mat, thorough: Boolean = true): Quad? {
+        val f = 480.0 / max(image.cols(), image.rows())
         val small = Mat()
-        Imgproc.resize(gray, small, Size(), f, f, Imgproc.INTER_AREA)
-        gray.release()
-
-        Imgproc.GaussianBlur(small, small, Size(5.0, 5.0), 0.0)
+        Imgproc.resize(image, small, Size(), f, f, Imgproc.INTER_AREA)
+        val planes = ArrayList<Mat>()
+        if (small.channels() == 1) {
+            planes += small
+        } else {
+            val gray = Mat()
+            Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
+            planes += gray
+            // Найтемніший із каналів: папір світлий у всіх трьох, а дерево, картон, кольорові речі —
+            // ні. Так видно край жовтого столу, однаково яскравого з папером.
+            val bgr = ArrayList<Mat>()
+            Core.split(small, bgr)
+            val low = Mat()
+            Core.min(bgr[0], bgr[1], low)
+            Core.min(low, bgr[2], low)
+            bgr.forEach { it.release() }
+            small.release()
+            planes += low
+        }
+        val w = planes[0].cols()
+        val h = planes[0].rows()
         // «Закриття» стирає темний текст на світлому папері, а краї аркуша лишає.
         val close = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
-        Imgproc.morphologyEx(small, small, Imgproc.MORPH_CLOSE, close)
-
-        val w = small.cols().toDouble()
-        val h = small.rows().toDouble()
-        val minArea = w * h * 0.12
-        val candidates = ArrayList<List<Point>>()
-
-        // Карта країв, за якою перевіряємо кандидатів: межа справжнього аркуша лежить на краях.
-        val support = Mat()
-        Imgproc.Canny(small, support, 30.0, 90.0)
         val k3 = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
-        Imgproc.dilate(support, support, k3)
-
-        for ((lo, hi) in listOf(15.0 to 45.0, 30.0 to 90.0, 60.0 to 180.0)) {
-            val edges = Mat()
-            Imgproc.Canny(small, edges, lo, hi)
-            Imgproc.dilate(edges, edges, k3)
-            quadsFrom(edges, minArea, candidates)
-            edges.release()
+        val candidates = ArrayList<List<Point>>()
+        val minArea = w * h * 0.12
+        val support = Mat.zeros(h, w, CvType.CV_8U)
+        val thin = Mat.zeros(h, w, CvType.CV_8U)
+        // Краї ще до «закриття»: між аркушем і білою річчю під ним видно лише тоненьку тінь, а
+        // «закриття» стирає її разом із текстом. Звідси беремо тільки довгі прямі.
+        val fine = Mat.zeros(h, w, CvType.CV_8U)
+        for (plane in planes) {
+            Imgproc.GaussianBlur(plane, plane, Size(5.0, 5.0), 0.0)
+            val edges0 = Mat()
+            Imgproc.Canny(plane, edges0, 12.0, 36.0)
+            Core.bitwise_or(fine, edges0, fine)
+            edges0.release()
+            Imgproc.morphologyEx(plane, plane, Imgproc.MORPH_CLOSE, close)
+            for ((lo, hi) in listOf(15.0 to 45.0, 30.0 to 90.0, 60.0 to 180.0)) {
+                val edges = Mat()
+                Imgproc.Canny(plane, edges, lo, hi)
+                if (lo == 30.0) Core.bitwise_or(thin, edges, thin)
+                Imgproc.dilate(edges, edges, k3)
+                if (lo == 30.0) Core.bitwise_or(support, edges, support)
+                quadsFrom(edges, minArea, candidates)
+                edges.release()
+            }
+            // Світлий аркуш на темнішому тлі: поріг Оцу дає його контур навіть із нечіткими краями.
+            val binary = Mat()
+            Imgproc.threshold(plane, binary, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+            quadsFrom(binary, minArea, candidates)
+            // Світлі речі впритул до аркуша (клавіатура, чашка) відриваються від нього «відкриттям».
+            val wide = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(25.0, 25.0))
+            Imgproc.morphologyEx(binary, binary, Imgproc.MORPH_OPEN, wide)
+            wide.release()
+            quadsFrom(binary, minArea, candidates)
+            binary.release()
         }
-        // Світлий аркуш на темнішому тлі: поріг Оцу дає його контур навіть із нечіткими краями.
-        val binary = Mat()
-        Imgproc.threshold(small, binary, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
-        quadsFrom(binary, minArea, candidates)
-        binary.release()
+        val lines = if (thorough) longLines(thin, fine) else emptyList()
+        for (l in lines) for (part in l.parts) { // довга пряма — теж край
+            Imgproc.line(support, part.first, part.second, Scalar.all(255.0), 3)
+        }
+        Imgproc.dilate(fine, fine, k3)
+        close.release(); k3.release()
+
+        val view = View(w, h, bytes(support), planes.map(::bytes), bytes(fine), lines)
+        fine.release()
+        val hough = ArrayList<List<Point>>()
+        quadsFromLines(lines, w, h, minArea, hough)
+        // Прямих буває багато, а їх четвірок — тисячі: спершу швидкий відбір за кількома точками сторін.
+        val likely = hough.sortedByDescending { view.quick(it) }.take(120)
+        candidates += likely.map { it to view.score(it) }.filter { it.second > 0 }.sortedByDescending { it.second }.take(16).map { it.first }
 
         // Сторони кандидатів — точніше, за самими краями: аркуш часто трохи вигнутий, і пряма між
         // грубо знайденими кутами йде повз край, тож справжній аркуш не проходив перевірку.
-        val edgeMap = Mat()
-        Imgproc.Canny(small, edgeMap, 30.0, 90.0)
         val edgePoints = Mat()
-        Core.findNonZero(edgeMap, edgePoints)
-        edgeMap.release()
+        Core.findNonZero(thin, edgePoints)
         val ep = IntArray((edgePoints.total() * 2).toInt()) // CV_32SC2: x, y парами
         if (ep.isNotEmpty()) edgePoints.get(0, 0, ep)
-        edgePoints.release()
-        val refined = candidates.map { c -> refineSides(c, ep, w, h)?.takeIf { reasonable(it, w, h) } ?: c }
+        edgePoints.release(); thin.release(); support.release()
+        planes.forEach { it.release() }
 
         var best: List<Point>? = null
         var bestScore = 0.0
-        for (c in refined) {
-            if (!reasonable(c, w, h)) continue
-            val area = polygonArea(c) / (w * h)
-            val edge = edgeSupport(c, support)
-            if (edge < 0.55) continue
-            val score = edge + 0.35 * area
-            if (score > bestScore) {
-                bestScore = score
-                best = c
+        for (c in candidates) {
+            val refined = refineSides(c, ep, w.toDouble(), h.toDouble())
+            for (q in listOfNotNull(refined, c)) {
+                // Підігнані сторони точніші: груба рамка перемагає, лише коли вона помітно краща.
+                val score = view.score(q) + if (q === refined) 0.15 else 0.0
+                if (score > bestScore) {
+                    bestScore = score
+                    best = q
+                }
             }
         }
-        small.release(); support.release(); close.release(); k3.release()
-        return best?.let { pts -> inset(Quad.order(pts.map { Offset((it.x / w).toFloat(), (it.y / h).toFloat()) })) }
+        val quad = best?.let { pts -> inset(Quad.order(pts.map { Offset((it.x / w).toFloat(), (it.y / h).toFloat()) })) }
+        return if (quad != null && thorough) trim(image, quad) else quad
+    }
+
+    /**
+     * Смужка сторонньої речі вздовж краю знайденого аркуша: під білим аркушем лежить щось таке саме
+     * біле (клавіатура, інший папір), і на зменшеному кадрі їх межі не видно. На вирівняному аркуші
+     * ця межа — пряма від одного краю сторінки до іншого; ні текст, ні лінії таблиць так далеко не
+     * сягають. Усе за нею відрізається.
+     */
+    internal fun trim(image: Mat, quad: Quad): Quad {
+        val w = image.cols().toDouble(); val h = image.rows().toDouble()
+        val p = quad.corners.map { Point(it.x * w, it.y * h) }
+        val across = max(dist(p[0], p[1]), dist(p[3], p[2]))
+        val down = max(dist(p[0], p[3]), dist(p[1], p[2]))
+        val f = 900 / max(across, down)
+        val pw = (across * f).roundToInt(); val ph = (down * f).roundToInt()
+        val corners = listOf(Point(0.0, 0.0), Point(pw - 1.0, 0.0), Point(pw - 1.0, ph - 1.0), Point(0.0, ph - 1.0))
+        val from = MatOfPoint2f(*p.toTypedArray()); val to = MatOfPoint2f(*corners.toTypedArray())
+        val there = Imgproc.getPerspectiveTransform(from, to); val back = Imgproc.getPerspectiveTransform(to, from)
+        val page = Mat()
+        Imgproc.warpPerspective(image, page, there, Size(pw.toDouble(), ph.toDouble()), Imgproc.INTER_AREA)
+        from.release(); to.release(); there.release()
+        if (page.channels() != 1) Imgproc.cvtColor(page, page, Imgproc.COLOR_BGR2GRAY)
+
+        // Відступи від країв: для кожної сторони (низ, праворуч, верх, ліворуч) — на її двох кінцях.
+        val cut = Array(4) {
+            strip(page).also { Core.rotate(page, page, Core.ROTATE_90_CLOCKWISE) } // далі внизу — сторона праворуч
+        }
+        page.release()
+        if (cut.all { it == null }) { back.release(); return quad }
+        fun line(side: Int): Pair<Point, Point> {
+            // Сторона, коли вона внизу, йде зліва направо; у системі сторінки — проти годинникової стрілки від низу.
+            val (a, b) = cut[side] ?: (0.0 to 0.0)
+            val r = pw - 1.0; val d = ph - 1.0
+            return when (side) {
+                0 -> Point(0.0, d - a) to Point(r, d - b)
+                1 -> Point(r - a, d) to Point(r - b, 0.0)
+                2 -> Point(r, a) to Point(0.0, b)
+                else -> Point(a, 0.0) to Point(b, d)
+            }
+        }
+        fun cross(m: Pair<Point, Point>, n: Pair<Point, Point>): Point {
+            val (a, b) = m; val (c, e) = n
+            val det = (b.x - a.x) * (e.y - c.y) - (b.y - a.y) * (e.x - c.x)
+            val t = ((c.x - a.x) * (e.y - c.y) - (c.y - a.y) * (e.x - c.x)) / det
+            return Point(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
+        }
+        val src = MatOfPoint2f(*(0 until 4).map { cross(line(it), line((it + 1) % 4)) }.toTypedArray())
+        val dst = MatOfPoint2f()
+        Core.perspectiveTransform(src, dst, back)
+        val result = Quad.order(dst.toList().map { Offset((it.x / w).toFloat().coerceIn(0f, 1f), (it.y / h).toFloat().coerceIn(0f, 1f)) })
+        src.release(); dst.release(); back.release()
+        return if (result.isConvex()) result else quad
+    }
+
+    /** Де вздовж низу [page] закінчується аркуш: відступ від низу на лівому й правому кінцях; null — чисто. */
+    private fun strip(page: Mat): Pair<Double, Double>? {
+        val found = fullLine(page, 0.0, 0.12) ?: return null
+        // Такі самі прямі й глибше на сторінці — це її власне оформлення (таблиця на весь аркуш).
+        if (fullLine(page, 0.13, 0.45) != null) return null
+        val (a, b) = found
+        // За межею має бути щось таке саме світле. Контрастну смугу прибрав би вже пошук країв, тож
+        // вона — частина самого аркуша (кольорова плашка внизу бланка).
+        val w = page.cols(); val h = page.rows()
+        fun level(from: Int, to: Int): Double {
+            if (to - from < 2) return -1.0
+            val part = page.submat(from, to, 0, w)
+            val v = ByteArray(part.rows() * part.cols())
+            val copy = part.clone().also { it.get(0, 0, v) }
+            copy.release(); part.release()
+            return v.map { it.toInt() and 0xFF }.sorted().let { it[it.size / 2].toDouble() }
+        }
+        val middle = h - ((a + b) / 2).toInt()
+        val outside = level(min(h, middle + 4), h); val inside = level(max(0, middle - h / 5), middle - 6)
+        if (outside >= 0 && outside < 0.6 * inside) return null
+        return a + 3.0 to b + 3.0 // разом із самою тінню межі
+    }
+
+    /**
+     * Майже горизонтальна пряма від лівого до правого краю [page], не ближче [near] і не далі [far]
+     * (частки висоти) від низу: відступи її кінців; з кількох — найдальша від низу.
+     */
+    private fun fullLine(page: Mat, near: Double, far: Double): Pair<Double, Double>? {
+        val w = page.cols(); val h = page.rows()
+        val top = max(0, h - (far * h).toInt() - 12); val bottom = h - (near * h).toInt()
+        val part = page.submat(top, bottom, 0, w)
+        val blur = Mat(); val dy = Mat(); val dx = Mat()
+        Imgproc.GaussianBlur(part, blur, Size(5.0, 5.0), 0.0)
+        Imgproc.Sobel(blur, dy, CvType.CV_16S, 0, 1)
+        Imgproc.Sobel(blur, dx, CvType.CV_16S, 1, 0)
+        val rows = bottom - top
+        val gy = ShortArray(rows * w).also { dy.get(0, 0, it) }
+        val gx = ShortArray(rows * w).also { dx.get(0, 0, it) }
+        part.release(); blur.release(); dy.release(); dx.release()
+        val n = 200
+        val xs = IntArray(n) { (3 + (w - 7.0) * it / (n - 1)).roundToInt() }
+        // Чи є в стовпці на цій висоті (±1 px) край, що йде вздовж.
+        val on = Array(rows) { y ->
+            BooleanArray(n) { i ->
+                (max(0, y - 1)..min(rows - 1, y + 1)).any { r ->
+                    val v = abs(gy[r * w + xs[i]].toInt())
+                    v > 10 && v > 1.5 * abs(gx[r * w + xs[i]].toInt())
+                }
+            }
+        }
+        val slope = (0.04 * w).toInt()
+        val t = DoubleArray(n) { xs[it] / (w - 1.0) }
+        var best: Pair<Double, Double>? = null
+        var bestScore = 0.0
+        val parts = IntArray(10)
+        for (a in 12 until rows - 5) for (b in max(12, a - slope)..min(rows - 6, a + slope)) {
+            parts.fill(0)
+            var hit = 0
+            for (i in 0 until n) if (on[(a + (b - a) * t[i]).roundToInt()][i]) { hit++; parts[i / 20]++ }
+            // Суцільна, і саме біля обох країв сторінки теж.
+            if (hit < 0.85 * n || parts.min() < 10 || parts[0] < 15 || parts[9] < 15) continue
+            val score = hit.toDouble() / n - 0.002 * (a + b) + 10
+            if (score > bestScore) { bestScore = score; best = (h - (top + a)).toDouble() to (h - (top + b)).toDouble() }
+        }
+        return best
+    }
+
+    private fun bytes(m: Mat) = ByteArray((m.total() * m.channels()).toInt()).also { m.get(0, 0, it) }
+
+    /**
+     * Зменшений кадр, за яким оцінюються кандидати: [edges] — краї, [planes] — яскравість без тексту,
+     * [fine] — усі краї, навіть слабкі, [lines] — довгі прямі.
+     */
+    private class View(
+        val w: Int, val h: Int, val edges: ByteArray, val planes: List<ByteArray>, val fine: ByteArray, val lines: List<Side>,
+    )
+
+    /**
+     * Скільки сторін [q] тягнуться далі за свій кут: край аркуша там не закінчився, тож кут — не кут
+     * (сусідня сторона лягла на лінію таблиці, а не на край).
+     */
+    private fun View.overrun(q: List<Offset>): Int {
+        var n = 0
+        for (i in 0 until 4) for ((a, b) in listOf(q[i] to q[(i + 1) % 4], q[(i + 1) % 4] to q[i])) {
+            val d = (b - a) / (b - a).getDistance() // за кутом b
+            var hit = 0; var total = 0
+            for (s in 6..30) {
+                val x = b.x + d.x * s; val y = b.y + d.y * s
+                if (x < 7 || y < 7 || x > w - 8 || y > h - 8) break
+                total++
+                if (edges[y.roundToInt() * w + x.roundToInt()].toInt() == 0) continue
+                val x1 = (x - d.y * 6).roundToInt(); val y1 = (y + d.x * 6).roundToInt()
+                val x2 = (x + d.y * 6).roundToInt(); val y2 = (y - d.x * 6).roundToInt()
+                if (planes.indices.any { abs(at(it, x1, y1) - at(it, x2, y2)) > max(9.0, 0.06 * at(it, x1, y1)) }) hit++
+            }
+            if (total >= 12 && hit > 0.8 * total) n++
+        }
+        return n
+    }
+
+    /** Пряма: нормаль (кут [theta]) і відстань [rho] від центру кадру; [parts] — її знайдені уламки. */
+    private class Side(val theta: Double, val rho: Double, var length: Double, val parts: ArrayList<Pair<Point, Point>>) {
+        val flat get() = abs(Math.sin(theta)) >= Math.sqrt(0.5)
+    }
+
+    /**
+     * Скільки країв ділять чотирикутник [q] наскрізь, від сторони до сторони: тоді це не аркуш, а аркуш
+     * разом із чимось під ним. Лінії таблиць до країв аркуша не доходять — на них це не спрацьовує.
+     */
+    private fun View.split(q: List<Offset>): Int = lines.count { l ->
+        val n = Offset(Math.cos(l.theta).toFloat(), Math.sin(l.theta).toFloat())
+        fun side(p: Offset) = (p.x - w / 2f) * n.x + (p.y - h / 2f) * n.y - l.rho.toFloat()
+        // Точка перетину зі стороною a–b, не ближче 5% до її кінців.
+        fun cut(a: Offset, b: Offset): Offset? {
+            val da = side(a); val db = side(b)
+            if (da * db >= 0) return null
+            val t = da / (da - db)
+            return if (t in 0.05f..0.95f) a + (b - a) * t else null
+        }
+        val (from, to) = if (l.flat) cut(q[0], q[3]) to cut(q[1], q[2]) else cut(q[0], q[1]) to cut(q[3], q[2])
+        if (from == null || to == null) return@count false
+        val steps = 100
+        var hit = 0; var ends = 0
+        for (s in 2..steps - 2) {
+            val at = from + (to - from) * (s.toFloat() / steps)
+            val x = at.x.roundToInt().coerceIn(0, w - 1); val y = at.y.roundToInt().coerceIn(0, h - 1)
+            if (fine[y * w + x].toInt() == 0) continue
+            hit++
+            if (s <= 4 || s >= steps - 4) ends++
+        }
+        hit > 65 && ends >= 5 // із 6 точок біля самих сторін: поля сторінки ширші
+    }
+
+    /** Наскільки чотирикутник схожий на аркуш; 0 — не він. */
+    private fun View.score(p: List<Point>): Double {
+        if (!reasonable(p, w.toDouble(), h.toDouble())) return 0.0
+        val q = Quad.order(p.map { Offset(it.x.toFloat(), it.y.toFloat()) }).corners
+        // Яскравість самого паперу — верхня чверть того, що всередині.
+        val inside = ArrayList<Int>()
+        for (i in 1..11) for (j in 1..11) {
+            val u = i / 12f; val v = j / 12f
+            val top = q[0] + (q[1] - q[0]) * u
+            val bottom = q[3] + (q[2] - q[3]) * u
+            val at = top + (bottom - top) * v
+            inside += at(0, at.x.roundToInt(), at.y.roundToInt())
+        }
+        inside.sort()
+        val paper = inside[inside.size * 3 / 4]
+
+        val cx = q.map { it.x }.average().toFloat(); val cy = q.map { it.y }.average().toFloat()
+        var hit = 0; var total = 0; var all = 0
+        var foreign = 0; var checked = 0
+        var sum = 0.0; var worst = 1.0; var sides = 0
+        for (i in 0 until 4) {
+            var sideHit = 0; var sideFine = 0; var sideTotal = 0; var differs = 0; var compared = 0
+            val a = q[i]; val b = q[(i + 1) % 4]
+            val len = hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+            var nx = -(b.y - a.y) / len; var ny = (b.x - a.x) / len // нормаль усередину
+            if ((cx - a.x) * nx + (cy - a.y) * ny < 0) { nx = -nx; ny = -ny }
+            val steps = max(8, len.toInt())
+            for (s in 0..steps) {
+                val t = s.toFloat() / steps
+                val fx = a.x + (b.x - a.x) * t; val fy = a.y + (b.y - a.y) * t
+                val x = fx.roundToInt(); val y = fy.roundToInt()
+                all++
+                // Межа кадру: аркуш, що виходить за край, краю там не має — ці точки не рахуємо зовсім.
+                if (x <= 2 || y <= 2 || x >= w - 3 || y >= h - 3) continue
+                sideTotal++
+                if (edges[y * w + x].toInt() != 0) sideHit++
+                if (fine[y * w + x].toInt() != 0) sideFine++
+                if (s % 3 != 0 || t < 0.04f || t > 0.96f) continue
+                compared++
+                val ix = (fx + nx * 6).roundToInt(); val iy = (fy + ny * 6).roundToInt()
+                val ox = (fx - nx * 6).roundToInt(); val oy = (fy - ny * 6).roundToInt()
+                if (at(0, ix, iy) < 0.45 * paper) foreign++ // темне одразу за межею: туди потрапив стіл
+                if (planes.indices.any { abs(at(it, ix, iy) - at(it, ox, oy)) > max(9.0, 0.06 * at(it, ix, iy)) }) differs++
+            }
+            // Суцільний, хоч і слабкий край (тоненька тінь аркуша на іншому білому) — теж край.
+            if (sideFine > 0.85 * sideTotal) sideHit = max(sideHit, (0.9 * sideFine).toInt())
+            hit += sideHit; total += sideTotal; checked += compared
+            sides++
+            // Сторона, що майже вся на межі кадру: чи скінчився там аркуш, не видно.
+            if (sideTotal < 0.35 * steps || compared == 0) {
+                sum += 0.6
+                worst = min(worst, 0.6)
+                continue
+            }
+            val side = 0.6 * sideHit / sideTotal + 0.4 * differs / compared
+            sum += side
+            worst = min(worst, side)
+        }
+        // Чотирикутник, що здебільшого лежить на межі кадру, — це сам кадр, а не документ.
+        if (total < all * 0.35 || checked == 0) return 0.0
+        val edge = hit.toDouble() / total
+        if (edge < 0.55) return 0.0
+        // Найгірша сторона важить окремо: три справжні краї й четвертий навмання через текст — не аркуш.
+        return sum / sides + 0.8 * worst + 0.3 * polygonArea(p) / (w * h) - 0.8 * foreign / checked -
+            (split(q).let { if (it == 0) 0.0 else 0.2 + 0.15 * min(it, 3) }) - 0.15 * overrun(q)
+    }
+
+    private fun View.quick(p: List<Point>): Double {
+        var worst = 24; var sum = 0
+        for (i in 0 until 4) {
+            val a = p[i]; val b = p[(i + 1) % 4]
+            var hit = 0
+            for (s in 0 until 24) {
+                val t = (s + 0.5) / 24
+                val x = (a.x + (b.x - a.x) * t).roundToInt(); val y = (a.y + (b.y - a.y) * t).roundToInt()
+                if (x <= 2 || y <= 2 || x >= w - 3 || y >= h - 3 || edges[y * w + x].toInt() != 0) hit++
+            }
+            sum += hit
+            worst = min(worst, hit)
+        }
+        return sum / 96.0 + worst / 24.0 + 0.3 * polygonArea(p) / (w * h)
+    }
+
+    private fun View.at(plane: Int, x: Int, y: Int): Int =
+        planes[plane][y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)].toInt() and 0xFF
+
+    /** Довгі прямі на картах країв [maps]; уламки однієї прямої складено разом. */
+    private fun longLines(vararg maps: Mat): List<Side> {
+        val ox = maps[0].cols() / 2.0; val oy = maps[0].rows() / 2.0
+        val shortSide = min(maps[0].cols(), maps[0].rows())
+        val raw = maps.flatMap { map ->
+            val found = Mat()
+            Imgproc.HoughLinesP(map, found, 1.0, Math.PI / 180, 40, shortSide * 0.12, 12.0)
+            val v = IntArray((found.total() * 4).toInt())
+            if (v.isNotEmpty()) found.get(0, 0, v)
+            found.release()
+            (0 until v.size / 4).map { i ->
+                val a = Point(v[i * 4].toDouble(), v[i * 4 + 1].toDouble()); val b = Point(v[i * 4 + 2].toDouble(), v[i * 4 + 3].toDouble())
+                val len = dist(a, b)
+                var nx = -(b.y - a.y) / len; var ny = (b.x - a.x) / len
+                if (if (abs(ny) >= abs(nx)) ny < 0 else nx < 0) { nx = -nx; ny = -ny }
+                Side(atan2(ny, nx), nx * (a.x - ox) + ny * (a.y - oy), len, arrayListOf(a to b))
+            }
+        }.sortedByDescending { it.length }
+        val lines = ArrayList<Side>()
+        for (s in raw) {
+            val same = lines.firstOrNull { abs(it.theta - s.theta) < 0.05 && abs(it.rho - s.rho) < 5 }
+            if (same != null) { same.length += s.length; same.parts += s.parts } else lines += s
+        }
+        return lines.filter { it.length > 0.25 * shortSide }
+    }
+
+    /** Чотирикутники з довгих прямих: дві ближчі до горизонталі, дві — до вертикалі. */
+    private fun quadsFromLines(lines: List<Side>, w: Int, h: Int, minArea: Double, out: MutableList<List<Point>>) {
+        val ox = w / 2.0; val oy = h / 2.0
+        val shortSide = min(w, h)
+        // Найдовші — і ще крайні: межа аркуша, перекрита речами, може бути коротшою за лінії таблиці.
+        fun top(flat: Boolean): List<Side> {
+            val all = lines.filter { it.flat == flat }
+            val byRho = all.sortedBy { it.rho }
+            return (all.sortedByDescending { it.length }.take(8) + byRho.take(3) + byRho.takeLast(3)).distinct().sortedBy { it.rho }
+        }
+        fun cross(a: Side, b: Side): Point? {
+            val det = Math.cos(a.theta) * Math.sin(b.theta) - Math.sin(a.theta) * Math.cos(b.theta)
+            if (abs(det) < 0.2) return null
+            return Point(
+                (a.rho * Math.sin(b.theta) - b.rho * Math.sin(a.theta)) / det + ox,
+                (b.rho * Math.cos(a.theta) - a.rho * Math.cos(b.theta)) / det + oy,
+            )
+        }
+        // Дві протилежні сторони цілком: кути — там, де вони закінчуються. Так знаходиться аркуш, чия
+        // третя сторона ледь видна (біле на білому).
+        for (isFlat in listOf(true, false)) {
+            val ends = lines.filter { it.flat == isFlat }.flatMap { it.parts }
+                .filter { dist(it.first, it.second) > shortSide * 0.35 }
+                .map { (a, b) -> if (if (isFlat) a.x <= b.x else a.y <= b.y) a to b else b to a }
+                .sortedByDescending { dist(it.first, it.second) }.take(14)
+            for (i in ends.indices) for (j in i + 1 until ends.size) {
+                val (a, b) = ends[i]; val (d, c) = ends[j]
+                if (min(dist(a, d), dist(b, c)) < shortSide * 0.25) continue
+                val p = listOf(a, b, c, d)
+                if (polygonArea(p) >= minArea) out += p
+            }
+        }
+        val flat = top(true); val steep = top(false)
+        for (i in flat.indices) for (j in i + 1 until flat.size) {
+            if (flat[j].rho - flat[i].rho < shortSide * 0.25) continue
+            for (k in steep.indices) for (l in k + 1 until steep.size) {
+                if (steep[l].rho - steep[k].rho < shortSide * 0.25) continue
+                val p = listOf(
+                    cross(flat[i], steep[k]) ?: continue, cross(flat[i], steep[l]) ?: continue,
+                    cross(flat[j], steep[l]) ?: continue, cross(flat[j], steep[k]) ?: continue,
+                )
+                if (p.any { it.x < -0.02 * w || it.y < -0.02 * h || it.x > 1.02 * w || it.y > 1.02 * h }) continue
+                val c = p.map { Point(it.x.coerceIn(0.0, w - 1.0), it.y.coerceIn(0.0, h - 1.0)) }
+                if (polygonArea(c) >= minArea) out += c
+            }
+        }
     }
 
     /**
@@ -675,35 +1176,6 @@ object DocImage {
         return sides.min() > 0.12 * min(w, h)
     }
 
-    /** Частка периметра чотирикутника, що лежить на краях зображення. */
-    private fun edgeSupport(p: List<Point>, edges: Mat): Double {
-        val q = Quad.order(p.map { Offset(it.x.toFloat(), it.y.toFloat()) }).corners
-        val data = ByteArray((edges.total() * edges.channels()).toInt())
-        edges.get(0, 0, data)
-        val cols = edges.cols()
-        val rows = edges.rows()
-        var hit = 0
-        var total = 0
-        var all = 0
-        for (i in 0 until 4) {
-            val a = q[i]; val b = q[(i + 1) % 4]
-            val steps = max(8, hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toInt())
-            for (s in 0..steps) {
-                val t = s.toFloat() / steps
-                val x = (a.x + (b.x - a.x) * t).roundToInt()
-                val y = (a.y + (b.y - a.y) * t).roundToInt()
-                all++
-                // Межа кадру: аркуш, що виходить за край, краю там не має — ці точки не рахуємо зовсім.
-                if (x <= 2 || y <= 2 || x >= cols - 3 || y >= rows - 3) continue
-                total++
-                if (data[y * cols + x].toInt() != 0) hit++
-            }
-        }
-        // Чотирикутник, що здебільшого лежить на межі кадру, — це сам кадр, а не документ.
-        if (total < all * 0.35) return 0.0
-        return hit.toDouble() / total
-    }
-
     private fun polygonArea(p: List<Point>): Double {
         var s = 0.0
         for (i in p.indices) {
@@ -719,6 +1191,6 @@ object DocImage {
     fun detectLuma(bytes: ByteArray, width: Int, height: Int): Quad? {
         val mat = Mat(height, width, CvType.CV_8UC1)
         mat.put(0, 0, bytes)
-        return detect(mat).also { mat.release() }
+        return detect(mat, thorough = false).also { mat.release() }
     }
 }

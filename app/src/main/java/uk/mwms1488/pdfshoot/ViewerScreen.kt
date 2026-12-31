@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -42,6 +43,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -91,13 +94,25 @@ fun ViewerScreen(
     onBack: () -> Unit,
     onShare: () -> Unit,
     onPrint: () -> Unit,
-    onRotate: (() -> Unit)?,      // null — файл записаний не нами, кут сторінок у ньому не поправити
+    onRename: (String) -> Unit,
+    onPages: () -> Unit,          // редагувати сторінки: повернути, замінити, додати, видалити
+    onCrop: (page: Int) -> Unit,  // обрізати сторінку, яку зараз видно
     onKeep: (() -> Unit)? = null, // PDF з іншої програми: «Зберегти до сканів»
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     val pdf = remember(file) { runCatching { PdfDoc(file) }.getOrNull() }
     DisposableEffect(pdf) { onDispose { pdf?.close() } }
+
+    var menu by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) }
+    if (renaming) {
+        RenameDialog(
+            initial = file.nameWithoutExtension,
+            onDismiss = { renaming = false },
+            onConfirm = { renaming = false; onRename(it) },
+        )
+    }
 
     // Масштаб і зсув перегляду: тут, а не в області сторінок, бо перехід до збігу пошуку їх скидає.
     var scale by remember { mutableFloatStateOf(1f) }
@@ -183,7 +198,15 @@ fun ViewerScreen(
                     }
                 },
             ) else TopAppBar(
-                title = { Text(file.nameWithoutExtension, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                title = {
+                    // Дотик до назви — перейменувати, не виходячи з документа.
+                    Text(
+                        file.nameWithoutExtension,
+                        Modifier.clickable(onClickLabel = "Перейменувати") { renaming = true },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(painterResource(R.drawable.ic_back), contentDescription = "Назад") }
                 },
@@ -196,16 +219,26 @@ fun ViewerScreen(
                             Icon(painterResource(R.drawable.ic_save), contentDescription = "Зберегти до сканів")
                         }
                     }
-                    if (onRotate != null) {
-                        IconButton(enabled = pdf != null, onClick = onRotate) {
-                            Icon(painterResource(R.drawable.ic_rotate), contentDescription = "Повернути сторінки")
-                        }
-                    }
-                    IconButton(enabled = pdf != null, onClick = onPrint) {
-                        Icon(painterResource(R.drawable.ic_print), contentDescription = "Друк")
-                    }
                     IconButton(onClick = onShare) {
                         Icon(painterResource(R.drawable.ic_share), contentDescription = "Поширити")
+                    }
+                    Box {
+                        IconButton(onClick = { menu = true }) {
+                            Icon(painterResource(R.drawable.ic_more), contentDescription = "Ще")
+                        }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            @Composable
+                            fun item(icon: Int, label: String, enabled: Boolean = true, action: () -> Unit) = DropdownMenuItem(
+                                text = { Text(label) },
+                                leadingIcon = { Icon(painterResource(icon), contentDescription = null) },
+                                enabled = enabled,
+                                onClick = { menu = false; action() },
+                            )
+                            item(R.drawable.ic_edit, "Перейменувати") { renaming = true }
+                            item(R.drawable.ic_crop, if (pdf?.pageCount == 1) "Обрізати" else "Обрізати цю сторінку", pdf != null) { onCrop(currentPage) }
+                            item(R.drawable.ic_pages, "Редагувати сторінки", pdf != null, onPages)
+                            item(R.drawable.ic_print, "Друк", pdf != null, onPrint)
+                        }
                     }
                 },
             )

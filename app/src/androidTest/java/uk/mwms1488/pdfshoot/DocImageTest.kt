@@ -80,6 +80,90 @@ class DocImageTest {
         assertTrue("фото вибілене: $dark", dark < 170)
     }
 
+    /** Білий аркуш частково на темній клавіатурі, поруч край столу й темна підлога. */
+    @Test fun clutter() {
+        val photo = photo(Color.rgb(205, 165, 120), clutter = true)
+        val file = File(out, "clutter-photo.jpg").apply { outputStream().use { photo.compress(Bitmap.CompressFormat.JPEG, 95, it) } }
+        val quad = DocImage.detect(file, 0)
+        assertNotNull("документ не знайдено", quad)
+        assertClose(quad!!, photo.width, photo.height)
+        File(out, "clutter-Auto.jpg").writeBytes(DocImage.process(file, 0, quad, 0, Filter.Auto))
+        // Рамка наживо має встигати за камерою.
+        val luma = ByteArray(640 * 480)
+        val small = Bitmap.createScaledBitmap(photo, 480, 640, true)
+        for (y in 0 until 480) for (x in 0 until 640) luma[y * 640 + x] = Color.green(small.getPixel(479 - y, x)).toByte()
+        DocImage.detectLuma(luma, 640, 480)
+        val t = System.nanoTime()
+        repeat(20) { DocImage.detectLuma(luma, 640, 480) }
+        val ms = (System.nanoTime() - t) / 20_000_000
+        android.util.Log.i("DocImageTest", "live: $ms ms")
+        assertTrue("рамка наживо: $ms мс на кадр", ms < 80)
+    }
+
+    /** Під аркушем біла річ, і рамка захопила її смужку: зайве відрізається з будь-якого боку. */
+    @Test fun stripOfWhiteObject() {
+        val photo = photo(Color.rgb(205, 165, 120), whiteBelow = true)
+        val file = File(out, "strip-photo.jpg").apply { outputStream().use { photo.compress(Bitmap.CompressFormat.JPEG, 95, it) } }
+        fun quad(c: List<Offset>) = Quad.order(c.map { Offset(it.x / photo.width, it.y / photo.height) })
+        val real = quad(corners)
+        val wide = quad(listOf(corners[0], corners[1], corners[2] + (corners[2] - corners[1]) * 0.05f, corners[3] + (corners[3] - corners[0]) * 0.04f))
+        for (turn in listOf(0, 90, 180, 270)) {
+            val image = DocImage.decode(file, turn, maxSide = 1200)
+            for ((start, name) in listOf(wide to "зі смужкою", real to "точна")) {
+                val got = DocImage.trim(image, start.rotated(turn))
+                got.corners.zip(real.rotated(turn).corners).forEach { (g, r) ->
+                    assertTrue("поворот $turn, рамка $name: $g замість $r", abs(g.x - r.x) < 0.012f && abs(g.y - r.y) < 0.012f)
+                }
+            }
+            image.release()
+        }
+    }
+
+    /**
+     * Сторінка з вигнутими лініями таблиці, сірою смугою між відблисками й темним краєм столу
+     * праворуч: лінії мають стати рівними, смуга — білою, край — чистим.
+     */
+    @Test fun curvedTableAndStain() {
+        val w = 2100; val h = 1500
+        fun bend(x: Float, y: Float) = 14f * kotlin.math.sin(x / w * 5f + y / h)
+        val page = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(page).apply {
+            drawColor(Color.WHITE)
+            // Вузька темніша смуга з плавними краями.
+            drawRect(850f, 0f, 1150f, h.toFloat(), Paint().apply {
+                shader = LinearGradient(850f, 0f, 1150f, 0f, intArrayOf(Color.WHITE, Color.rgb(196, 194, 182), Color.WHITE), null, Shader.TileMode.CLAMP)
+            })
+            val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(30, 30, 40); strokeWidth = 4f }
+            for (r in 0..6) {
+                val y = 300f + r * 130f
+                for (x in 200 until 1900 step 10) drawLine(x.toFloat(), y + bend(x.toFloat(), y), x + 10f, y + bend(x + 10f, y), line)
+            }
+            for (c in 0..5) {
+                val x = 200f + c * 340f
+                for (y in 300 until 1080 step 10) {
+                    fun dx(v: Float) = 12f * kotlin.math.sin(v / h * 4f)
+                    drawLine(x + dx(y.toFloat()), y + bend(x, y.toFloat()), x + dx(y + 10f), y + 10f + bend(x, y + 10f), line)
+                }
+            }
+            drawRect(w - 14f, 500f, w.toFloat(), h.toFloat(), Paint().apply { color = Color.rgb(40, 30, 25) })
+        }
+        val file = File(out, "curved.jpg").apply { outputStream().use { page.compress(Bitmap.CompressFormat.JPEG, 95, it) } }
+        val jpeg = DocImage.process(file, 0, Quad.Full, 0, Filter.Auto)
+        File(out, "curved-Auto.jpg").writeBytes(jpeg)
+        val got = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+        fun dark(x: Int, y: Int) = Color.green(got.getPixel(x, y)) < 128
+        // Верхня лінія таблиці: на якій висоті вона в різних місцях.
+        val tops = (260..1840 step 40).mapNotNull { x -> (200 until 420).firstOrNull { dark(x, it) } }
+        assertTrue("верхньої лінії не видно", tops.size > 30)
+        assertTrue("лінія хвиляста: ${tops.max() - tops.min()} px", tops.max() - tops.min() <= 5)
+        // Між горизонтальними лініями: їхні кінці трохи виступають за край таблиці.
+        val lefts = (0..5).flatMap { r -> listOf(340, 365, 390).map { it + r * 130 } }.mapNotNull { y -> (120 until 300).firstOrNull { dark(it, y) } }
+        assertTrue("край таблиці кривий: ${lefts.max() - lefts.min()} px", lefts.max() - lefts.min() <= 6)
+        val stain = brightness(got, 1000f / w, 1250f / h)
+        assertTrue("смуга лишилась: $stain", stain > 246)
+        assertTrue("край столу лишився", !dark(got.width - 4, 1200))
+    }
+
     private fun run(name: String, background: Int) {
         val photo = photo(background)
         val file = File(out, "$name-photo.jpg").apply { outputStream().use { photo.compress(Bitmap.CompressFormat.JPEG, 95, it) } }
@@ -130,7 +214,7 @@ class DocImageTest {
     }
 
     /** 12-Мп «фото»: аркуш з текстом, таблицею, печаткою й фото в перспективі, з тінню й шумом. */
-    private fun photo(background: Int, handShadow: Boolean = false): Bitmap {
+    private fun photo(background: Int, handShadow: Boolean = false, clutter: Boolean = false, whiteBelow: Boolean = false): Bitmap {
         val page = Bitmap.createBitmap(2100, 2970, Bitmap.Config.ARGB_8888)
         Canvas(page).apply {
             drawColor(Color.rgb(250, 249, 245))
@@ -165,6 +249,22 @@ class DocImageTest {
             repeat(4000) {
                 grain.color = Color.argb(40, rnd.nextInt(256), rnd.nextInt(256), rnd.nextInt(256))
                 drawRect(rnd.nextFloat() * 3000, rnd.nextFloat() * 4000, rnd.nextFloat() * 3000 + 60, rnd.nextFloat() * 4000 + 8, grain)
+            }
+            if (clutter) {
+                val key = Paint().apply { color = Color.rgb(28, 28, 30) }
+                val cap = Paint().apply { color = Color.rgb(60, 60, 64) }
+                drawRect(0f, 150f, 2200f, 950f, key)
+                for (r in 0 until 4) for (c in 0 until 11) drawRect(20f + c * 198f, 170f + r * 195f, 195f + c * 198f, 340f + r * 195f, cap)
+                drawRect(2780f, 0f, 3000f, 4000f, Paint().apply { color = Color.rgb(25, 22, 20) })
+            }
+            if (whiteBelow) { // біла річ під нижнім краєм аркуша, з м'якою тінню від нього
+                val c = corners
+                val path = android.graphics.Path().apply {
+                    moveTo(c[3].x - 80, c[3].y - 300); lineTo(c[2].x + 80, c[2].y - 300)
+                    lineTo(c[2].x + 80, c[2].y + 400); lineTo(c[3].x - 80, c[3].y + 400); close()
+                }
+                drawPath(path, Paint().apply { color = Color.rgb(238, 237, 233) })
+                drawLine(c[3].x, c[3].y + 4, c[2].x, c[2].y + 4, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(150, 148, 145); strokeWidth = 16f })
             }
             val m = Matrix()
             val src = floatArrayOf(0f, 0f, 2100f, 0f, 2100f, 2970f, 0f, 2970f)
